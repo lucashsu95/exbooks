@@ -88,6 +88,9 @@ class OfficialBookAdmin(admin.ModelAdmin):
                     "author",
                     "publisher",
                     "publisher_ref",
+                    # 管理員手動更正書名、作者、出版社後勾選，之後發布就不會再被
+                    # 外部書目覆寫；取消勾選則下次發布會重新查證
+                    "catalog_verified",
                 )
             },
         ),

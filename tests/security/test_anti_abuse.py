@@ -442,3 +442,168 @@ class TestCatalogFirstComeFirstServed:
         publish_book(UserFactory(), _publish_data(title="想改掉"), photos=[_jpeg()])
         assert calls == []
         assert OfficialBook.objects.get().title == "已查證"
+
+
+# ============================================================
+# 審查必修（#14 #15 第二輪）
+# ============================================================
+def _underage_user():
+    user = UserFactory()
+    today = date.today()
+    user.profile.birth_date = today.replace(year=today.year - 10)
+    user.profile.save(update_fields=["birth_date"])
+    return user
+
+
+class TestUnderageGate:
+    def test_web_underage_user_is_gated(self):
+        client = Client()
+        client.force_login(_underage_user())
+        response = client.get(reverse("books:list"))
+        assert response.status_code == 302
+        assert response["Location"] == reverse("accounts:complete_profile")
+        page = client.get(reverse("accounts:complete_profile"))
+        assert page.status_code == 403
+        assert "未滿 18 歲" in page.content.decode()
+
+    def test_session_api_underage_gets_403(self):
+        client = Client()
+        client.force_login(_underage_user())
+        response = client.get("/deals/api/deals/")
+        assert response.status_code == 403
+        assert response.json()["code"] == "underage"
+
+    def test_jwt_api_underage_gets_403(self):
+        user = _underage_user()
+        api = APIClient()
+        api.credentials(
+            HTTP_AUTHORIZATION=f"Bearer {RefreshToken.for_user(user).access_token}"
+        )
+        response = api.get("/deals/api/deals/")
+        assert response.status_code == 403
+        assert "未滿 18 歲" in response.json()["detail"]
+
+
+class TestWebBirthDateRules:
+    def test_profile_form_rejects_change_and_underage(self):
+        from accounts.forms import CompleteProfileForm, ProfileForm
+
+        profile = UserFactory().profile
+        original = profile.birth_date
+        form = ProfileForm(
+            data={"nickname": "x", "birth_date": "2000-01-01"}, instance=profile
+        )
+        assert form.fields["birth_date"].disabled
+        form.is_valid()
+        assert profile.birth_date == original
+
+        empty = _user_without_birth_date().profile
+        today = date.today()
+        form = CompleteProfileForm(
+            data={"birth_date": today.replace(year=today.year - 10).isoformat()},
+            instance=empty,
+        )
+        assert not form.is_valid()
+        assert "birth_date" in form.errors
+
+    def test_admin_can_edit_birth_date(self):
+        from django.contrib import admin
+
+        from accounts.models import UserProfile
+
+        model_admin = admin.site._registry[UserProfile]
+        fields = [f for _, opts in model_admin.fieldsets for f in opts["fields"]]
+        assert "birth_date" in fields
+        assert "birth_date" not in (model_admin.readonly_fields or ())
+
+
+def _google_response(items):
+    response = SimpleNamespace(
+        json=lambda: {"items": items} if items is not None else {},
+        raise_for_status=lambda: None,
+    )
+    return response
+
+
+def _volume(isbn="9789861234564", **info):
+    volume = {
+        "title": "書名",
+        "authors": ["作者"],
+        "publisher": "出版社",
+        "industryIdentifiers": [{"type": "ISBN_13", "identifier": isbn}],
+    }
+    volume.update(info)
+    return {"volumeInfo": volume}
+
+
+class TestCatalogVerification:
+    def test_mismatched_isbn_not_verified(self):
+        from books.services.isbn_service import verified_catalog_data
+
+        with patch(
+            "books.services.isbn_service.httpx.get",
+            return_value=_google_response([_volume(isbn="9780306406157")]),
+        ):
+            assert verified_catalog_data("9789861234564") is None
+
+    def test_incomplete_fields_not_verified(self):
+        from books.services.isbn_service import verified_catalog_data
+
+        with patch(
+            "books.services.isbn_service.httpx.get",
+            return_value=_google_response([_volume(publisher="")]),
+        ):
+            assert verified_catalog_data("9789861234564") is None
+
+    def test_matching_complete_record_verified(self):
+        from books.services.isbn_service import verified_catalog_data
+
+        with patch(
+            "books.services.isbn_service.httpx.get",
+            return_value=_google_response([_volume()]),
+        ):
+            assert verified_catalog_data("9789861234564") == {
+                "title": "書名",
+                "author": "作者",
+                "publisher": "出版社",
+            }
+
+    def test_admin_can_edit_catalog_verified(self):
+        from django.contrib import admin
+
+        model_admin = admin.site._registry[OfficialBook]
+        fields = [f for _, opts in model_admin.fieldsets for f in opts["fields"]]
+        assert "catalog_verified" in fields
+        assert "catalog_verified" not in (model_admin.readonly_fields or ())
+
+
+class TestIsbnNegativeCache:
+    def test_not_found_is_cached(self):
+        from books.services.isbn_service import lookup_by_isbn
+
+        with patch(
+            "books.services.isbn_service.httpx.get",
+            return_value=_google_response(None),
+        ) as mocked:
+            assert lookup_by_isbn("9789861234564", include_database=False) is None
+            assert lookup_by_isbn("9789861234564", include_database=False) is None
+        assert mocked.call_count == 1
+
+    def test_error_is_cached_briefly(self):
+        import httpx
+
+        from books.services import isbn_service
+
+        with patch(
+            "books.services.isbn_service.httpx.get",
+            side_effect=httpx.TimeoutException("slow"),
+        ) as mocked, patch.object(
+            isbn_service.cache, "set", wraps=isbn_service.cache.set
+        ) as cache_set:
+            first = isbn_service.lookup_by_isbn("9789861234564", include_database=False)
+            second = isbn_service.lookup_by_isbn(
+                "9789861234564", include_database=False
+            )
+        assert first == second == {"error": "timeout"}
+        assert mocked.call_count == 1
+        assert cache_set.call_args.args[2] == isbn_service.ERROR_CACHE_TIMEOUT

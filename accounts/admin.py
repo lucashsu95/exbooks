@@ -123,7 +123,8 @@ class UserProfileAdmin(admin.ModelAdmin):
     list_per_page = 20
 
     fieldsets = (
-        ("關聯帳號", {"fields": ("user", "nickname")}),
+        # 出生日期使用者填過就不能改（BR-11），填錯由管理員在這裡更正
+        ("關聯帳號", {"fields": ("user", "nickname", "birth_date")}),
         (
             "偏好設定",
             {
