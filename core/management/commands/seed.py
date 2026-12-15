@@ -1,6 +1,8 @@
 import random
+import secrets
 
 from django.conf import settings
+from django.contrib.auth.hashers import make_password
 from django.contrib.auth.models import User
 from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
@@ -10,7 +12,8 @@ from books.models import BookSet, OfficialBook, SharedBook
 from deals.models import Deal, DealMessage, LoanExtension, Notification, Rating
 
 
-# 固定帳密的示範帳號，讓任何人 clone 後執行 seed 都能直接登入（僅供本地開發）
+# 示範帳號。DEBUG=True（本地開發）用下面的固定密碼，clone 後執行 seed 就能直接登入；
+# DEBUG=False 加 --force 時改用每次隨機產生的密碼，只印一次（#28）。
 DEMO_ACCOUNTS = [
     {
         "username": "admin",
@@ -59,19 +62,35 @@ class Command(BaseCommand):
             "--force",
             action="store_true",
             default=False,
-            help="Allow running when DEBUG is False (creates fixed demo admin credentials!)",
+            help="DEBUG=False 時仍執行（會清資料；示範帳號改用隨機密碼）",
+        )
+        parser.add_argument(
+            "--noinput",
+            "--no-input",
+            action="store_false",
+            dest="interactive",
+            default=True,
+            help="DEBUG=False 加 --force 時不再詢問確認",
         )
 
     def handle(self, *args, **options):
         if not settings.DEBUG and not options["force"]:
             raise CommandError(
-                "拒絕執行：DEBUG=False（疑似正式環境）。seed 會清除資料並建立固定帳密的"
-                f"示範管理員帳號（{_ADMIN['email']} / {_ADMIN['password']}）。"
+                "拒絕執行：DEBUG=False（疑似正式環境）。seed 會清除資料並建立"
+                f"示範管理員帳號（{_ADMIN['email']}）。"
                 "若確定要在此環境執行，請加上 --force。"
             )
 
+        # 非本地開發不用固定密碼：每個示範帳號產生一組隨機密碼
+        self.random_passwords = not settings.DEBUG
+        if self.random_passwords and options["interactive"]:
+            self._confirm_force()
+
         amount = options["amount"]
         clear = options["clear"]
+
+        # 清資料前先檢查，避免清到一半才發現既有帳號不能動
+        self._check_existing_demo_accounts(clear)
 
         if clear:
             self._clear_data()
@@ -97,30 +116,78 @@ class Command(BaseCommand):
             self.style.SUCCESS("Existing data cleared (Superusers preserved).")
         )
 
+    def _confirm_force(self):
+        """DEBUG=False 加 --force 時再確認一次（--noinput 可略過）。"""
+        db_name = settings.DATABASES["default"]["NAME"]
+        self.stdout.write(
+            self.style.WARNING(
+                f"即將清除資料庫 {db_name} 的資料並建立示範帳號（DEBUG=False）。"
+            )
+        )
+        answer = input("確定要繼續請輸入 yes：")
+        if answer.strip() != "yes":
+            raise CommandError("已取消。")
+
+    def _demo_mismatch(self, user, acct):
+        """既有帳號與示範帳號定義不符的地方；隨機密碼模式不比對密碼。"""
+        problems = []
+        if user.email != acct["email"]:
+            problems.append("email")
+        if user.is_staff != acct["is_staff"] or user.is_superuser != acct["is_superuser"]:
+            problems.append("權限")
+        if not self.random_passwords and not user.check_password(acct["password"]):
+            problems.append("密碼")
+        return problems
+
+    def _check_existing_demo_accounts(self, clear):
+        """
+        同名帳號已存在且跟示範帳號定義不符時中止，不覆寫（#28）。
+
+        clear 時非 superuser 會被清掉重建，只需檢查會留下來的帳號。
+        """
+        for acct in DEMO_ACCOUNTS:
+            user = User.objects.filter(username=acct["username"]).first()
+            if user is None or (clear and not user.is_superuser):
+                continue
+            problems = self._demo_mismatch(user, acct)
+            if problems:
+                raise CommandError(
+                    f"帳號 {acct['username']} 已存在，且{'、'.join(problems)}"
+                    "與示範帳號不同。seed 不會覆寫既有帳號，請先自行處理這個帳號再執行。"
+                )
+
     def _ensure_demo_accounts(self):
-        """建立/更新固定帳密的示範帳號，並把 email 標記為已驗證。"""
+        """建立示範帳號並把 email 標記為已驗證；既有且相符的帳號不改密碼。"""
         from allauth.account.models import EmailAddress
 
         self.stdout.write("Ensuring demo accounts...")
         for acct in DEMO_ACCOUNTS:
             user, created = User.objects.get_or_create(username=acct["username"])
-            if not created and (
-                user.email != acct["email"]
-                or user.is_staff != acct["is_staff"]
-                or user.is_superuser != acct["is_superuser"]
-                or not user.check_password(acct["password"])
-            ):
-                self.stdout.write(
-                    self.style.WARNING(
-                        f"  {acct['username']} 已存在且與示範帳號定義不符，"
-                        f"將覆寫其 email/權限/密碼。"
+            if not created and self._demo_mismatch(user, acct):
+                # handle() 已先檢查過，這裡只防程式流程改動後漏檢
+                raise CommandError(f"帳號 {acct['username']} 與示範帳號不同，不覆寫。")
+            password = acct["password"]
+            if created:
+                if self.random_passwords:
+                    password = secrets.token_urlsafe(16)
+                user.email = acct["email"]
+                user.is_staff = acct["is_staff"]
+                user.is_superuser = acct["is_superuser"]
+                user.set_password(password)
+                user.save()
+            elif self.random_passwords:
+                if user.check_password(acct["password"]):
+                    # 舊版 seed 留下的固定密碼帳號：強制換成隨機密碼（#28）
+                    password = secrets.token_urlsafe(16)
+                    user.set_password(password)
+                    user.save(update_fields=["password"])
+                    self.stdout.write(
+                        self.style.WARNING(
+                            f"  {acct['email']} 原本是固定示範密碼，已改成下面的隨機密碼。"
+                        )
                     )
-                )
-            user.email = acct["email"]
-            user.is_staff = acct["is_staff"]
-            user.is_superuser = acct["is_superuser"]
-            user.set_password(acct["password"])
-            user.save()
+                else:
+                    password = "（既有帳號，保留原密碼）"
 
             email, _ = EmailAddress.objects.get_or_create(
                 user=user,
@@ -135,10 +202,10 @@ class Command(BaseCommand):
                 primary=False
             )
 
-            action = "created" if created else "updated"
+            action = "created" if created else "existing"
             self.stdout.write(
                 self.style.SUCCESS(
-                    f"  {acct['email']} / {acct['password']} ({acct['role']}, {action})"
+                    f"  {acct['email']} / {password} ({acct['role']}, {action})"
                 )
             )
 
@@ -195,6 +262,11 @@ class Command(BaseCommand):
             # 1. Users
             profiles = factories.UserProfileFactory.create_batch(counts["users"])
             users = [p.user for p in profiles]
+            if self.random_passwords:
+                # 假用戶的共用密碼（testpass123）只給本地開發；其他環境改成無法登入
+                User.objects.filter(pk__in=[u.pk for u in users]).update(
+                    password=make_password(None)
+                )
             self.stdout.write(f"Created {len(users)} users with profiles.")
 
             # 2. OfficialBooks

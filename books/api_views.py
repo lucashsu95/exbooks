@@ -2,7 +2,9 @@ from rest_framework import viewsets, status
 from rest_framework.permissions import IsAuthenticatedOrReadOnly, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.decorators import action
-from rest_framework.exceptions import PermissionDenied
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import filters
 from books.models.official_book import OfficialBook
@@ -84,7 +86,16 @@ class SharedBookViewSet(viewsets.ModelViewSet):
         # Ensure only the owner can update the book
         if serializer.instance.owner != self.request.user:
             raise PermissionDenied("Only the owner can update this book.")
-        serializer.save()
+        # 與 Web 端 update_book 同一規則：有進行中交易時不能改流通方式（#11）
+        with transaction.atomic():
+            try:
+                book_service.assert_terms_change_allowed(
+                    serializer.instance,
+                    serializer.validated_data.get("transferability"),
+                )
+            except DjangoValidationError as e:
+                raise ValidationError({"transferability": e.messages}) from e
+            serializer.save()
 
     def perform_destroy(self, instance):
         # 與 Web 端 book_delete 一致：僅 owner 可刪除

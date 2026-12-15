@@ -93,6 +93,12 @@ class Deal(FSMModelMixin, UpdatableModel):
         verbose_name=_("到期日"),
         help_text=_("僅 LN/TF 類型交易需要"),
     )
+    loan_duration_days = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        verbose_name=_("借閱天數"),
+        help_text=_("申請時鎖定的借期（僅 LN/TF）；面交完成時依此計算到期日"),
+    )
     applicant_rated = models.BooleanField(
         default=False,
         verbose_name=_("申請者已評價"),
@@ -287,9 +293,9 @@ class Deal(FSMModelMixin, UpdatableModel):
 
         # 重新計算到期日
         if self.deal_type in (Deal.DealType.LOAN, Deal.DealType.TRANSFER):
-            self.due_date = timezone.now().date() + timedelta(
-                days=shared_book.loan_duration_days
-            )
+            # 用申請時鎖定的借期（#11）；舊交易沒有這個值才退回書籍目前設定
+            days = self.loan_duration_days or shared_book.loan_duration_days
+            self.due_date = timezone.now().date() + timedelta(days=days)
 
     @transition(
         field=status,

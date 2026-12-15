@@ -34,7 +34,9 @@ from books.services.isbn_service import (
     isbn_lookup_variants,
     verified_catalog_data,
 )
+from books.services.photo_service import check_photo_quota
 from books.services.photo_service import validate_and_process as process_book_photo
+from core.constants import MAX_PHOTOS_PER_BOOK
 from deals.services.notification_service import (
     notify_book_available,
     recently_notified_wishers,
@@ -410,6 +412,8 @@ def publish_book(owner, data, photos=(), cover=None, cover_url=""):
     Raises:
         ValidationError: 照片驗證/處理失敗
     """
+    # 照片張數先擋（#7），超過上限就不必再查外部書目、下載封面
+    photos = check_photo_quota(0, photos, MAX_PHOTOS_PER_BOOK)
     isbn, existing = resolve_catalog_isbn(data["isbn"])
     # 新書目或尚未查證的書目才去查外部書目（有快取；在事務外，避免網路請求佔住連線）
     verified = None
@@ -471,6 +475,36 @@ def assert_book_toggle_permission(user):
         raise PermissionDenied(BOOK_TOGGLE_DENIED)
 
 
+# 佔用書籍的交易狀態（申請中、已接受、已面交）；字串值避免 import deals.models
+_ACTIVE_DEAL_STATUSES = ("Q", "P", "M")
+
+
+def assert_terms_change_allowed(book, new_transferability):
+    """
+    書有進行中的交易時，不允許改流通方式（#11 交易條款中途被改）。
+
+    流通方式決定交易結束後書回到 owner 還是繼續傳下去，申請者是看著
+    當時的設定申請的，交易進行中改掉等於單方改條款。借期則在申請時
+    鎖在交易上（Deal.loan_duration_days），owner 之後改不影響既有交易。
+
+    需在 transaction 內、且在任何一般讀取之前呼叫：會鎖住書籍那一列，
+    與交易流程同一把鎖；MySQL REPEATABLE READ 的畫面在第一次一般讀取時固定，
+    先讀了別的東西，後面數進行中交易就可能看不到別人剛 commit 的交易。
+
+    Raises:
+        ValidationError: 有進行中的交易且流通方式要變更
+    """
+    current = (
+        SharedBook.objects.select_for_update()
+        .values_list("transferability", flat=True)
+        .get(pk=book.pk)
+    )
+    if new_transferability is None or new_transferability == current:
+        return
+    if book.deals.filter(status__in=_ACTIVE_DEAL_STATUSES).exists():
+        raise ValidationError("這本書有進行中的交易，交易結束前不能更改流通方式。")
+
+
 def update_book(book, user, data, photos=()):
     """
     更新書籍資訊（SharedBook 欄位 + 新增照片；OfficialBook 只補空白欄位）。
@@ -489,11 +523,22 @@ def update_book(book, user, data, photos=()):
 
     Raises:
         PermissionDenied: Level 0 使用者
-        ValidationError: 照片驗證/處理失敗
+        ValidationError: 照片驗證/處理失敗；有進行中交易時改流通方式
     """
     assert_book_edit_permission(user)
 
+    photos = list(photos)
     with transaction.atomic():
+        # ModelForm 驗證時已把新值寫進 book，這裡以資料庫的值比對。
+        # 要排在 transaction 的第一個查詢：MySQL REPEATABLE READ 在第一次一般讀取
+        # 就固定畫面，先鎖書再讀進行中交易，才看得到別人剛 commit 的交易
+        assert_terms_change_allowed(book, data["transferability"])
+
+        if photos:
+            # 上面已鎖住書，這裡再數照片，平行上傳不會一起超過上限
+            existing = book.photos.filter(deal__isnull=True).count()
+            check_photo_quota(existing, photos, MAX_PHOTOS_PER_BOOK)
+
         # 共用書目只補空白欄位，不覆寫其他 owner 也看得到的內容
         fill_blank_catalog_fields(book.official_book, data)
 
