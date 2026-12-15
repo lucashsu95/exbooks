@@ -154,6 +154,8 @@ class Deal(FSMModelMixin, UpdatableModel):
             ).exclude(pk=self.pk)
         )
         for sibling in self._auto_cancelled_deals:
+            # 共用已鎖住的書籍實例，auto_cancel 若改書不會跟 reserve() 互相覆寫
+            sibling.shared_book = shared_book
             sibling.auto_cancel()
             sibling.save(update_fields=["status", "updated_at"])
 
@@ -175,8 +177,11 @@ class Deal(FSMModelMixin, UpdatableModel):
         回應者拒絕交易申請。
 
         狀態轉換：REQUESTED → CANCELLED
-        副作用（由 signal 處理）：
-        - 發送拒絕通知
+        副作用：
+        - EX 申請被拒絕時，書籍從「例外狀況」還原（同 cancel_request）
+        - 發送拒絕通知（由 signal 處理）
+
+        呼叫端（decline_deal）負責鎖住並重讀書籍。
         """
         logger.info("FSM transition", extra={
             "model": self.__class__.__name__,
@@ -184,6 +189,7 @@ class Deal(FSMModelMixin, UpdatableModel):
             "from": self.status,
             "to": Deal.Status.CANCELLED,
         })
+        self._restore_book_from_exception()
 
     @transition(
         field=status,
@@ -205,17 +211,8 @@ class Deal(FSMModelMixin, UpdatableModel):
             "to": Deal.Status.CANCELLED,
         })
         # BR-14：只有 EX 在建立時改過書籍狀態（→ 例外狀況），取消時才需要還原。
-        # 其他類別建立申請時不動書籍，取消也不動，避免把已下架或已被預約的書
-        # 寫回舊狀態。還原只在書仍是「例外狀況」時才做，並走 FSM 轉換。
         # 呼叫端（cancel_deal）負責鎖住並重讀書籍。
-        shared_book = self.shared_book
-        if (
-            self.deal_type == Deal.DealType.EXCEPT
-            and shared_book.status == SharedBook.Status.EXCEPTION
-            and self.previous_book_status in SharedBook.EXCEPTION_RESTORABLE
-        ):
-            shared_book.withdraw_exception(self.previous_book_status)
-            shared_book.save(update_fields=["status", "updated_at"])
+        self._restore_book_from_exception()
 
     @transition(
         field=status,
@@ -289,8 +286,10 @@ class Deal(FSMModelMixin, UpdatableModel):
         副作用（由 signal 處理）：
         - 通知被取消的申請者
 
-        注意：不恢復書籍狀態——書即將被 reserve()，
-        也不得跑 cancel_request() 的還書邏輯。
+        EX 申請被自動取消時，跟拒絕、取消一樣還原書籍的「例外狀況」。
+        實際上能取代 EX 的只有另一筆 EX（其他類別接受時書必須是 T/R），
+        那筆 EX 還在進行中，所以 _restore_book_from_exception 不會動書；
+        非 EX 的交易一律不動書——書即將被 reserve()。
         """
         logger.info("FSM transition", extra={
             "model": self.__class__.__name__,
@@ -298,6 +297,44 @@ class Deal(FSMModelMixin, UpdatableModel):
             "from": self.status,
             "to": Deal.Status.CANCELLED,
         })
+        self._restore_book_from_exception()
+
+    def _restore_book_from_exception(self):
+        """
+        EX 申請結束在「已請求」階段（取消、拒絕、被自動取消）時，
+        把書從「例外狀況」還原成申請前的狀態。
+
+        只在以下情況還原，並走 FSM 轉換：
+        - 這筆是 EX，書仍是「例外狀況」，申請前狀態可以還原；
+        - 同一本書沒有其他進行中的 EX 交易（否則書的例外狀況屬於那筆）。
+
+        其他類別建立申請時不動書籍，結束時也不動，避免把已下架或
+        已被預約的書寫回舊狀態。呼叫端須已鎖住並重讀書籍。
+        """
+        shared_book = self.shared_book
+        if (
+            self.deal_type != Deal.DealType.EXCEPT
+            or shared_book.status != SharedBook.Status.EXCEPTION
+            or self.previous_book_status not in SharedBook.EXCEPTION_RESTORABLE
+        ):
+            return
+        other_active_exception = (
+            Deal.objects.filter(
+                shared_book_id=shared_book.pk,
+                deal_type=Deal.DealType.EXCEPT,
+                status__in=(
+                    Deal.Status.REQUESTED,
+                    Deal.Status.RESPONDED,
+                    Deal.Status.MEETED,
+                ),
+            )
+            .exclude(pk=self.pk)
+            .exists()
+        )
+        if other_active_exception:
+            return
+        shared_book.withdraw_exception(self.previous_book_status)
+        shared_book.save(update_fields=["status", "updated_at"])
 
     def _both_rated(self):
         """FSM 條件：雙方都已評價。"""
