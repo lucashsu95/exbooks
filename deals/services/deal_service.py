@@ -476,6 +476,24 @@ def upload_deal_photos(deal, uploader, photos, caption=""):
 # ============================================================================
 # FSM 狀態轉換封裝
 # ============================================================================
+#
+# 鎖序（全部交易 service 一致）：先鎖交易，再鎖書籍。
+# 鎖住後一律重讀，再檢查狀態，避免用過期資料覆寫同時發生的轉換。
+# 同一本書的多筆交易（accept 的 BR-15 自動取消）在鎖住書之後才讀取。
+
+
+def _lock_deal_and_book(deal):
+    """
+    依統一鎖序鎖住交易與書籍並重讀（呼叫端須在 transaction.atomic 內）。
+
+    回傳重讀後的 deal，deal.shared_book 是已鎖住的書籍實例。
+    """
+    deal = Deal.objects.select_for_update().get(id=deal.id)
+    deal.shared_book = SharedBook.objects.select_for_update().get(
+        id=deal.shared_book_id
+    )
+    return deal
+
 
 
 @transaction.atomic
@@ -495,10 +513,7 @@ def accept_deal(deal):
     """
     logger.info("accept_deal", extra={"deal_id": deal.id})
     # 行鎖：確保接受流程原子性，防止併發接受 (Phase 1-4)
-    deal = Deal.objects.select_for_update().get(id=deal.id)
-    deal.shared_book = SharedBook.objects.select_for_update().get(
-        id=deal.shared_book_id
-    )
+    deal = _lock_deal_and_book(deal)
 
     if not can_proceed(deal.accept):
         raise ValidationError("只有「已請求」狀態的交易可以接受")
@@ -542,19 +557,24 @@ def accept_deal(deal):
     return deal
 
 
+@transaction.atomic
 def decline_deal(deal):
     """
     回應者拒絕交易申請。
 
     使用 FSM 狀態轉換：REQUESTED → CANCELLED
 
-    副作用（由 Signal 處理）：
-    - 發送拒絕通知
+    副作用：
+    - EX 申請被拒絕時還原書籍狀態（見 Deal.decline）
+    - 發送拒絕通知（由 Signal 處理）
+
+    依統一鎖序（先交易後書籍）鎖住後重讀再檢查狀態。
 
     Raises:
         ValidationError: 如果狀態轉換不允許
     """
     logger.info("decline_deal", extra={"deal_id": deal.id})
+    deal = _lock_deal_and_book(deal)
     if not can_proceed(deal.decline):
         raise ValidationError("只有「已請求」狀態的交易可以拒絕")
 
@@ -584,17 +604,14 @@ def cancel_deal(deal):
     - BR-14: 只有 EX 會還原書籍狀態（見 Deal.cancel_request）
     - 發送取消通知（由 Signal 處理）
 
-    鎖序與 accept_deal 相同（先交易後書籍），鎖住後重讀，
+    依統一鎖序（先交易後書籍）鎖住後重讀，
     避免用過期的交易或書籍狀態覆寫同時發生的轉換。
 
     Raises:
         ValidationError: 如果狀態轉換不允許
     """
     logger.info("cancel_deal", extra={"deal_id": deal.id})
-    deal = Deal.objects.select_for_update().get(id=deal.id)
-    deal.shared_book = SharedBook.objects.select_for_update().get(
-        id=deal.shared_book_id
-    )
+    deal = _lock_deal_and_book(deal)
     if not can_proceed(deal.cancel_request):
         raise ValidationError("只有「已請求」狀態的交易可以取消")
 
@@ -626,17 +643,21 @@ def complete_meeting(deal):
     - 重新計算到期日
     - 發送面交完成通知
 
+    依統一鎖序（先交易後書籍）鎖住後重讀再檢查狀態，
+    兩邊同時按確認面交時只有一個會成功。
+
     Raises:
         ValidationError: 如果狀態轉換不允許
     """
     logger.info("complete_meeting", extra={"deal_id": deal.id})
+    deal = _lock_deal_and_book(deal)
     if not can_proceed(deal.complete_meeting):
         raise ValidationError("只有「已回應」狀態的交易可以確認面交")
 
     deal.complete_meeting()
     deal.save()
 
-    shared_book = SharedBook.objects.get(pk=deal.shared_book_id)
+    shared_book = deal.shared_book
     record_exchange_event(
         shared_book=deal.shared_book,
         event_type=ExchangeEvent.EventType.DEAL_MEETING_COMPLETED,
@@ -678,6 +699,7 @@ def complete_meeting(deal):
 # ============================================================================
 
 
+@transaction.atomic
 def process_book_due(deal):
     """
     處理借閱到期（由排程任務呼叫）。
@@ -686,8 +708,13 @@ def process_book_due(deal):
     - 「開放傳遞」書籍到期 → 狀態變 T（可移轉）
     - BR-12: 「閱畢即還」到期前未提出還書申請即視為逾期
 
+    依統一鎖序（先交易後書籍）鎖住後重讀，下面的檢查都用鎖住後的資料：
+    排程重疊執行、或排程跑到一半時對方剛好確認歸還，都不會重複扣分或
+    把剛歸還的書改成應返還。
+
     Note: 此函式不變更 Deal 狀態，只更新 SharedBook 狀態。
     """
+    deal = _lock_deal_and_book(deal)
     if deal.status != Deal.Status.MEETED:
         logger.debug("process_book_due skipped: not MEETED", extra={"deal_id": deal.id})
         return
@@ -751,8 +778,8 @@ def process_book_due(deal):
         },
     )
 
-    # 通知持有者與貢獻者書籍已逾期
-    notify_book_overdue(deal)
+    # 通知持有者與貢獻者書籍已逾期（commit 後才寄，回滾不外發）
+    transaction.on_commit(lambda: notify_book_overdue(deal))
 
 
 def _return_book_on_confirm(deal, shared_book):
@@ -824,13 +851,14 @@ def confirm_return(deal, confirmed_by, force=False):
             "force": force,
         },
     )
+    # 行鎖：確保歸還流程與書籍狀態更新原子性。
+    # 依統一鎖序（先交易後書籍），狀態檢查放在鎖住重讀之後
+    deal = _lock_deal_and_book(deal)
+    shared_book = deal.shared_book
+
     # 狀態檢查：只有 MEETED 狀態可以確認歸還
     if deal.status != Deal.Status.MEETED:
         raise ValidationError("只有「已面交」狀態的交易可以確認歸還")
-
-    # 行鎖：確保歸還流程與書籍狀態更新原子性
-    shared_book = SharedBook.objects.select_for_update().get(id=deal.shared_book_id)
-    deal = Deal.objects.select_for_update().get(id=deal.id)
 
     # 權限檢查：一般模式僅持有者(Responder)可確認、強制模式僅收書方
     # （判定單一來源見 can_confirm_return）
