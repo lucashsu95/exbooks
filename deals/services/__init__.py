@@ -8,6 +8,7 @@ from .deal_service import (
     process_book_due,
     validate_deal_applicant,
     can_confirm_return,
+    transfer_close_blocked,
 )
 from .rating_service import create_rating, process_pending_ratings
 from .extension_service import (
@@ -59,6 +60,7 @@ __all__ = [
     "process_book_due",
     "validate_deal_applicant",
     "can_confirm_return",
+    "transfer_close_blocked",
     # rating_service
     "create_rating",
     "process_pending_ratings",

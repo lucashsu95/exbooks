@@ -5,7 +5,7 @@ E2E 真實可觀測性證據測試
 1. 建立書籍與用戶
 2. 申請借閱 (create_deal) → REQUESTED
 3. 接受交易 (accept_deal) → RESPONDED
-4. 確認面交 (complete_meeting) → MEETED
+4. 雙方確認面交 (complete_meeting) → MEETED
 5. 觸發 Celery 任務處理到期/歸還 (process_due_books, confirm_return)
 6. 觸發異常檢測 (run_anomaly_detection)
 
@@ -25,8 +25,9 @@ from core.observability.anomaly_detectors import run_all as run_anomaly_detectio
 from core.observability.business_events import emit_audit_event, emit_business_event
 from core.observability.trace_context import clear, new_trace
 from deals.models import Deal
-from deals.services.deal_service import accept_deal, complete_meeting, create_deal
+from deals.services.deal_service import accept_deal, create_deal
 from deals.services.deal_service import confirm_return
+from tests.helpers import meet
 
 # ──────────────────────────────────────────────────────────────────────────────
 # 輔助：發射 system 層日誌（技術除錯）日誌，帶入 trace_id
@@ -308,7 +309,7 @@ def test_e2e_observability_evidence(capture_three_tier_logs, setup_users, setup_
     emit_audit_event("deal.accepted", {"deal_id": deal_id, "responder_id": str(deal.responder_id)})
 
     # ─── Step 4: 完成面交 ───
-    deal = complete_meeting(deal)
+    deal = meet(deal)
     print(f"Meeting completed: status={deal.status}, keeper={deal.shared_book.keeper_id}")
 
     emit_system_log(trace_id, logging.INFO, f"Meeting completed: {deal_id}", deal_id=deal_id, new_keeper=deal.shared_book.keeper_id)

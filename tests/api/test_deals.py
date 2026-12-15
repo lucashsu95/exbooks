@@ -136,6 +136,17 @@ class TestDealsAPI:
         url = reverse("deals:deal-complete-meeting", kwargs={"pk": self.deal.pk})
         response = self.client.post(url)
 
+        # 只有一方確認：交易仍是「已回應」，書也還沒交出去（#4）
+        assert response.status_code == status.HTTP_200_OK
+        self.deal.refresh_from_db()
+        assert self.deal.status == Deal.Status.RESPONDED
+        assert self.deal.applicant_meeting_confirmed_at is not None
+
+        # 另一方也確認後才算面交完成
+        token = self._get_token(self.user_b)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+        response = self.client.post(url)
+
         assert response.status_code == status.HTTP_200_OK
         self.deal.refresh_from_db()
         assert self.deal.status == Deal.Status.MEETED

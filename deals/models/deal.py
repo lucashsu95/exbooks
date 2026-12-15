@@ -101,6 +101,16 @@ class Deal(FSMModelMixin, UpdatableModel):
         default=False,
         verbose_name=_("回應者已評價"),
     )
+    applicant_meeting_confirmed_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name=_("申請者確認面交時間"),
+    )
+    responder_meeting_confirmed_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        verbose_name=_("回應者確認面交時間"),
+    )
 
     class Meta:
         db_table = "exbook_deal"
@@ -214,16 +224,24 @@ class Deal(FSMModelMixin, UpdatableModel):
         # 呼叫端（cancel_deal）負責鎖住並重讀書籍。
         self._restore_book_from_exception()
 
+    def _both_confirmed_meeting(self):
+        """FSM 條件：交易雙方都已確認面交（#4：不接受單方確認）。"""
+        return bool(
+            self.applicant_meeting_confirmed_at and self.responder_meeting_confirmed_at
+        )
+
     @transition(
         field=status,
         source=Status.RESPONDED,
         target=Status.MEETED,
+        conditions=[_both_confirmed_meeting],
     )
     def complete_meeting(self):
         """
-        確認面交完成。
+        確認面交完成（雙方都確認後才會轉換）。
 
         狀態轉換：RESPONDED → MEETED
+        前置條件：申請者和回應者都已確認面交（見 deal_service.complete_meeting）
         副作用：
         - BR-8: 變更 SharedBook.keeper
         - 書籍狀態依交易類別轉移

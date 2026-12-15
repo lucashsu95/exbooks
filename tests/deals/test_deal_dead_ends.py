@@ -23,7 +23,6 @@ from deals.models import Deal
 from deals.services.deal_service import (
     accept_deal,
     cancel_deal,
-    complete_meeting,
     confirm_return,
     create_deal,
     create_exception,
@@ -32,6 +31,7 @@ from deals.services.deal_service import (
 )
 from deals.services.rating_service import create_rating
 from tests.factories import SharedBookFactory, UserFactory
+from tests.helpers import meet
 
 
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -89,7 +89,7 @@ def _borrowed(transferability=SharedBook.Transferability.RETURN, days=7):
     )
     deal = create_deal(reader, book, deal_type)
     accept_deal(deal)
-    complete_meeting(_deal(deal.pk))
+    meet(_deal(deal.pk))
     return _deal(deal.pk), owner, reader
 
 
@@ -191,7 +191,7 @@ class TestAcceptRestoreAndException:
         assert _deal(rs.pk).status == Deal.Status.RESPONDED
         assert _book(deal.shared_book_id).status == SharedBook.Status.RESTORABLE
 
-        complete_meeting(_deal(rs.pk))
+        meet(_deal(rs.pk))
         book = _book(deal.shared_book_id)
         assert book.status == SharedBook.Status.SUSPENDED
         assert book.keeper == owner
@@ -213,7 +213,7 @@ class TestAcceptRestoreAndException:
         assert _deal(ex.pk).status == Deal.Status.RESPONDED
         assert _book(deal.shared_book_id).status == SharedBook.Status.EXCEPTION
 
-        complete_meeting(_deal(ex.pk))
+        meet(_deal(ex.pk))
         assert _deal(ex.pk).status == Deal.Status.MEETED
         assert _book(deal.shared_book_id).status == SharedBook.Status.EXCEPTION
 
@@ -303,7 +303,7 @@ class TestConfirmReturnAfterDue:
         accept_deal(rg)
         assert _book(deal.shared_book_id).status == SharedBook.Status.RESERVED
 
-        complete_meeting(_deal(rg.pk))
+        meet(_deal(rg.pk))
         book = _book(deal.shared_book_id)
         assert book.status == SharedBook.Status.SUSPENDED
         assert book.keeper == owner
@@ -336,14 +336,14 @@ class TestConfirmReturnAfterDue:
         _overdue(deal, 7)
         rs = create_deal(reader, _book(deal.shared_book_id), Deal.DealType.RESTORE)
         accept_deal(rs)
-        complete_meeting(_deal(rs.pk))
+        meet(_deal(rs.pk))
         _rate_both(rs)
         confirm_return(_deal(rs.pk), confirmed_by=owner)
 
         reader2 = UserFactory()
         ln2 = create_deal(reader2, _book(deal.shared_book_id), Deal.DealType.LOAN)
         accept_deal(ln2)
-        complete_meeting(_deal(ln2.pk))
+        meet(_deal(ln2.pk))
 
         with days_later(8):
             with pytest.raises(ValidationError, match="不在這筆交易的借閱者手上"):

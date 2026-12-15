@@ -52,6 +52,8 @@ class DealSerializer(serializers.ModelSerializer):
             "due_date",
             "applicant_rated",
             "responder_rated",
+            "applicant_meeting_confirmed_at",
+            "responder_meeting_confirmed_at",
         ]
         # applicant 恆為 request.user、responder 由 service 判定；
         # book_set 由 service 依 shared_book 推導（不接受 client 指定）；
@@ -65,6 +67,8 @@ class DealSerializer(serializers.ModelSerializer):
             "due_date",
             "applicant_rated",
             "responder_rated",
+            "applicant_meeting_confirmed_at",
+            "responder_meeting_confirmed_at",
         ]
 
 

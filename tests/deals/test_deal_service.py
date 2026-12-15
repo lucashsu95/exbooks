@@ -27,6 +27,7 @@ from tests.factories import (
     SharedBookFactory,
     UserFactory,
 )
+from tests.helpers import meet
 
 
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -616,7 +617,7 @@ class TestCompleteMeeting:
             applicant=applicant,
             responder=owner,
         )
-        complete_meeting(deal)
+        meet(deal)
         deal.refresh_from_db()
         book.refresh_from_db()
         assert deal.status == Deal.Status.MEETED
@@ -642,7 +643,7 @@ class TestCompleteMeeting:
             applicant=applicant,
             responder=owner,
         )
-        complete_meeting(deal)
+        meet(deal)
         book.refresh_from_db()
         assert book.keeper == applicant
         assert book.status == SharedBook.Status.OCCUPIED
@@ -664,7 +665,7 @@ class TestCompleteMeeting:
             applicant=applicant,
             responder=owner,
         )
-        complete_meeting(deal)
+        meet(deal)
         book.refresh_from_db()
         assert book.keeper == owner
         assert book.status == SharedBook.Status.SUSPENDED
@@ -672,7 +673,7 @@ class TestCompleteMeeting:
     def test_non_responded_raises(self):
         deal = DealFactory(status="Q")
         with pytest.raises(ValidationError, match="已回應"):
-            complete_meeting(deal)
+            complete_meeting(deal, deal.applicant)
 
     def test_notification_both_parties(self):
         owner = UserFactory()
@@ -691,7 +692,7 @@ class TestCompleteMeeting:
             applicant=applicant,
             responder=owner,
         )
-        complete_meeting(deal)
+        meet(deal)
         meeted_notifs = Notification.objects.filter(
             notification_type="DEAL_MEETED",
         )
@@ -965,10 +966,10 @@ class TestConfirmReturn:
         assert deal.status == "M", "雙方評價後交易仍應維持 MEETED，需點擊歸還才結案"
 
     def test_non_responder_cannot_confirm_return(self):
-        """申請者無法確認歸還（只有持有者可以）。"""
+        """借用交易的申請者無法確認歸還（只有收書方 owner 可以）。"""
         deal, book, owner, applicant = self._make_loan_deal_meeted()
 
-        with pytest.raises(ValidationError, match="持有者"):
+        with pytest.raises(ValidationError, match="可以確認歸還的一方"):
             confirm_return(deal, confirmed_by=applicant)
 
     def test_non_meeted_deal_raises(self):
@@ -991,8 +992,11 @@ class TestConfirmReturn:
         with pytest.raises(ValidationError, match="已面交"):
             confirm_return(deal, confirmed_by=owner)
 
-    def test_transfer_book_can_confirm_return_in_transfer_deal(self):
-        """TRANSFER 流通性書籍在 TF 交易中可以歸還。"""
+    def test_transfer_deal_cannot_be_closed_while_book_with_holder(self):
+        """
+        #5：傳遞交易借期內書在現任持有者手上，交出方確認歸還會被擋下，
+        書不會被抽回 owner、也不會重新上架。
+        """
         owner = UserFactory()
         applicant = UserFactory()
         book = SharedBookFactory(
@@ -1007,19 +1011,18 @@ class TestConfirmReturn:
             status="M",
             applicant=applicant,
             responder=owner,
+            applicant_rated=True,
+            responder_rated=True,
         )
 
-        # Phase 1-5: 補足評價以便完成交易
-        deal.applicant_rated = True
-        deal.responder_rated = True
-        deal.save()
-
-        # 開放傳遞的 TF 交易可以由 applicant (新 keeper) 或 owner 進行某些確認操作
-        # 由於我們已修改 confirm_return 支援 TRANSFER 交易，這裡應能成功執行
-        confirm_return(deal, confirmed_by=owner)
+        with pytest.raises(ValidationError, match="借期到了"):
+            confirm_return(deal, confirmed_by=owner)
 
         deal.refresh_from_db()
-        assert deal.status == Deal.Status.DONE
+        book.refresh_from_db()
+        assert deal.status == Deal.Status.MEETED
+        assert book.keeper == applicant
+        assert book.status == SharedBook.Status.OCCUPIED
 
 
 # ============================================================
