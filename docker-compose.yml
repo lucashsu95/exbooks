@@ -101,6 +101,11 @@ services:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?請在 .env 設定 REDIS_PASSWORD}
       # redis-cli 讀這個變數做認證，healthcheck 不用把密碼寫在指令上
       REDISCLI_AUTH: ${REDIS_PASSWORD:?請在 .env 設定 REDIS_PASSWORD}
+    # 官方映像的 entrypoint 只在第一個參數是 redis-server 時才降權；
+    # 這裡用 sh -c 啟動，所以直接指定以 redis 使用者執行，不以 root 跑
+    # 舊版 compose 已經用 root 跑過的話，volume 裡的檔案是 root 的，
+    # 升級前要先 chown（見 README「Docker 部署」）
+    user: redis
     # 密碼從環境變數帶入，不寫死在 compose 檔
     command:
       - sh

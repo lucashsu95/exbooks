@@ -150,3 +150,56 @@ def test_force_asks_for_confirmation():
     ):
         call_command("seed", "--force", stdout=StringIO(), stderr=StringIO())
     mock_clear.assert_called_once()
+
+
+# ---------------------------------------------------------------------------
+# 審查必修：舊 seed 留下的固定密碼帳號
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.django_db
+@override_settings(DEBUG=False)
+def test_force_rotates_legacy_fixed_password_admin():
+    """舊版 seed 建的 admin／admin12345 不能被當成「相符的既有帳號」留下來。"""
+    admin = User.objects.create_superuser("admin", "admin@example.com", "admin12345")
+    output = _run_accounts_only("--force", "--noinput")
+    admin.refresh_from_db()
+    assert not admin.check_password("admin12345")
+    assert "固定示範密碼" in output
+    assert "admin12345" not in output
+
+
+@pytest.mark.django_db
+def test_check_demo_accounts_fails_on_fixed_password():
+    User.objects.create_superuser("admin", "admin@example.com", "admin12345")
+    with pytest.raises(CommandError, match="固定密碼"):
+        call_command("check_demo_accounts", stdout=StringIO(), stderr=StringIO())
+
+
+@pytest.mark.django_db
+def test_check_demo_accounts_passes_without_demo_accounts():
+    User.objects.create_superuser("boss", "boss@real.example", "strong-pass-123")
+    out = StringIO()
+    call_command("check_demo_accounts", stdout=out, stderr=StringIO())
+    assert "沒有示範帳號" in out.getvalue()
+
+
+@pytest.mark.django_db
+def test_check_demo_accounts_warns_on_changed_password():
+    User.objects.create_user("reader", "reader@example.com", "changed-pass-123")
+    out = StringIO()
+    call_command("check_demo_accounts", stdout=out, stderr=StringIO())
+    assert "不是固定密碼" in out.getvalue()
+
+
+def test_redis_service_runs_as_non_root():
+    """官方映像用 sh -c 啟動時不會自動降權，compose 要指定 user（審查必修）。"""
+    import re
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[2] / "docker-compose.yml").read_text(
+        encoding="utf-8"
+    )
+    # 取出 redis 服務那一段（到下一個同層服務為止）
+    block = re.search(r"^  redis:\n(.*?)(?=^  \S)", text, re.M | re.S).group(1)
+    assert re.search(r"^    user: redis$", block, re.M)

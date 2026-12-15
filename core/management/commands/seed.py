@@ -176,7 +176,18 @@ class Command(BaseCommand):
                 user.set_password(password)
                 user.save()
             elif self.random_passwords:
-                password = "（既有帳號，保留原密碼）"
+                if user.check_password(acct["password"]):
+                    # 舊版 seed 留下的固定密碼帳號：強制換成隨機密碼（#28）
+                    password = secrets.token_urlsafe(16)
+                    user.set_password(password)
+                    user.save(update_fields=["password"])
+                    self.stdout.write(
+                        self.style.WARNING(
+                            f"  {acct['email']} 原本是固定示範密碼，已改成下面的隨機密碼。"
+                        )
+                    )
+                else:
+                    password = "（既有帳號，保留原密碼）"
 
             email, _ = EmailAddress.objects.get_or_create(
                 user=user,

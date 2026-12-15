@@ -111,7 +111,8 @@ python manage.py seed
 > 加 `--force` 會再要求輸入 `yes` 確認（`--noinput` 可略過），示範帳號改用隨機密碼（只印一次），
 > 假用戶設為無法登入。部署請用 `createsuperuser` 建立正式帳號。
 > 重新執行 `seed` 會清除既有假資料（保留 superuser）後重新產生。同名帳號已存在且 email、權限
-> 或密碼跟示範帳號不同時，seed 會中止，不會覆寫。
+> 或密碼跟示範帳號不同時，seed 會中止，不會覆寫。`DEBUG=False` 時若既有示範帳號還是舊的固定密碼，
+> seed 會把它改成隨機密碼並印出一次。
 
 ### 5. 啟動開發伺服器
 
@@ -161,6 +162,15 @@ CELERY_TASK_ALWAYS_EAGER=false
 ```
 
 需要真寄信時另取消 `.env` 中 `EMAIL_*` 區塊的註解並填入 SMTP 憑證。
+
+部署前請確認：
+
+- `.env` 裡如果有自己寫的 `REDIS_URL`，請刪掉，讓 compose 用帶密碼的預設值，不然會連不上 Redis。
+- 資料庫裡沒有 seed 的示範帳號（`admin@example.com`、`reader@example.com`）。執行
+  `docker compose exec web python manage.py check_demo_accounts` 檢查，有固定密碼的帳號時會回傳錯誤。
+- Redis 現在以 `redis` 使用者執行。如果之前已經用舊版 compose 跑過（以 root 執行），
+  升級前先把 volume 的擁有者改掉：
+  `docker compose run --rm --user root --entrypoint chown redis -R redis:redis /data`
 
 ### 2. 啟動所有服務
 
