@@ -8,6 +8,7 @@ import logging
 
 from django.core.exceptions import ValidationError
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from django_fsm import can_proceed
 
@@ -124,6 +125,9 @@ def review_appeal(appeal_id, reviewer, decision, notes=""):
     """
     appeal = Appeal.objects.select_for_update().get(id=appeal_id)
 
+    if reviewer is not None and appeal.user_id == reviewer.pk:
+        raise ValidationError("不能審核自己的申訴")
+
     # 選擇對應的 FSM 轉換方法
     if decision == "approve":
         if not can_proceed(appeal.approve):
@@ -173,11 +177,28 @@ def _active_suspensions(user):
     )
 
 
-def _link_active_suspensions(user, appeal):
-    """帳號停權申訴送出時，記下它針對的是哪幾筆生效中的停權處分。"""
-    _active_suspensions(user).filter(related_appeal__isnull=True).update(
-        related_appeal=appeal
+# 已經結束、但沒解除停權的申訴；處分連到這些申訴時，視同還沒有人申訴
+_FINISHED_WITHOUT_LIFT = (Appeal.Status.REJECTED, Appeal.Status.CLOSED)
+
+
+def _unclaimed(queryset):
+    """還沒有進行中或已核准的申訴針對的處分（沒連結，或連到已駁回、已取消的申訴）。"""
+    return queryset.filter(
+        Q(related_appeal__isnull=True)
+        | Q(related_appeal__status__in=_FINISHED_WITHOUT_LIFT)
     )
+
+
+def _link_active_suspensions(user, appeal):
+    """帳號停權申訴送出時，記下它針對的是哪幾筆生效中的停權處分。
+
+    前一次申訴被駁回或自己取消後重新申訴，處分要改連到新的申訴，
+    不然新申訴核准時找不到要解除的處分。
+    """
+    ids = list(
+        _unclaimed(_active_suspensions(user)).values_list("pk", flat=True)
+    )
+    Violation.objects.filter(pk__in=ids).update(related_appeal=appeal)
 
 
 def _lift_appealed_suspensions(appeal, reviewer):
@@ -188,8 +209,8 @@ def _lift_appealed_suspensions(appeal, reviewer):
     """
     targets = _active_suspensions(appeal.user).filter(related_appeal=appeal)
     if not targets.exists():
-        targets = _active_suspensions(appeal.user).filter(
-            related_appeal__isnull=True, created_at__lte=appeal.created_at
+        targets = _unclaimed(_active_suspensions(appeal.user)).filter(
+            created_at__lte=appeal.created_at
         )
     lifted_ids = []
     for violation in targets.select_for_update():

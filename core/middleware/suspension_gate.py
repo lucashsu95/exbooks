@@ -16,7 +16,11 @@ from django.shortcuts import redirect
 from django.urls import Resolver404, resolve, reverse
 
 from accounts.services.suspension_check import SUSPENDED_MESSAGE, is_suspended
-from core.middleware.age_gate import EXEMPT_PATH_PREFIXES, is_api_path
+from core.middleware.age_gate import is_api_path
+
+# 停權中仍可直接放行的路徑前綴。不能沿用年齡門檻的清單：那份含 /admin/，
+# 停權中的管理員會進得了後台，自己解除停權
+SUSPENSION_EXEMPT_PATH_PREFIXES = ("/static/", "/media/", "/captcha/", "/robots.txt")
 
 # 停權中仍可使用的網頁與 API（以 namespace:url_name 判斷）
 SUSPENSION_ALLOWED_VIEW_NAMES = {
@@ -77,7 +81,7 @@ SUSPENSION_ALLOWED_URL_NAMES = {
 
 
 def is_allowed_while_suspended(path: str) -> bool:
-    if path.startswith(EXEMPT_PATH_PREFIXES):
+    if path.startswith(SUSPENSION_EXEMPT_PATH_PREFIXES):
         return True
     try:
         match = resolve(path)

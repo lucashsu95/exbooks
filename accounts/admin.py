@@ -257,6 +257,9 @@ class UserProfileAdmin(admin.ModelAdmin):
 
 
 class ViolationAdminForm(forms.ModelForm):
+    # 由 ViolationAdmin.get_form 帶入目前登入的管理員
+    current_user = None
+
     class Meta:
         model = Violation
         fields = "__all__"
@@ -264,6 +267,13 @@ class ViolationAdminForm(forms.ModelForm):
     def clean(self):
         cleaned = super().clean()
         if self.instance._state.adding:
+            target = cleaned.get("user")
+            if (
+                self.current_user is not None
+                and target is not None
+                and target.pk == self.current_user.pk
+            ):
+                self.add_error("user", "不能對自己開立處分")
             from accounts.services.violation_service import (
                 TEMPORARY_SUSPENSION_DAYS_RANGE,
             )
@@ -321,6 +331,11 @@ class ViolationAdmin(admin.ModelAdmin):
         ),
         ("系統", {"fields": ("updated_at",), "classes": ["collapse"]}),
     )
+
+    def get_form(self, request, obj=None, change=False, **kwargs):
+        form = super().get_form(request, obj, change=change, **kwargs)
+        form.current_user = request.user
+        return form
 
     @admin.display(description="處分類型")
     def action_type_colored(self, obj):
@@ -382,10 +397,16 @@ class ViolationAdmin(admin.ModelAdmin):
         from accounts.services.violation_service import ViolationService
 
         count = 0
-        for violation in queryset.filter(is_active=True).select_related("user"):
+        targets = queryset.filter(is_active=True).select_related("user")
+        own = targets.filter(user=request.user).count()
+        for violation in targets.exclude(user=request.user):
             ViolationService.lift_violation(violation, request.user)
             count += 1
         self.message_user(request, f"已解除 {count} 筆處分", messages.SUCCESS)
+        if own:
+            self.message_user(
+                request, f"有 {own} 筆是你自己的處分，不能自己解除", messages.WARNING
+            )
 
 
 @admin.register(Appeal)
@@ -441,9 +462,15 @@ class AppealAdmin(admin.ModelAdmin):
 
     def _review(self, request, queryset, decision):
         count = 0
-        for appeal in queryset.filter(status=Appeal.Status.UNDER_REVIEW):
+        pending = queryset.filter(status=Appeal.Status.UNDER_REVIEW)
+        own = pending.filter(user=request.user).count()
+        for appeal in pending.exclude(user=request.user):
             appeal_service.review_appeal(appeal.pk, request.user, decision)
             count += 1
+        if own:
+            self.message_user(
+                request, f"有 {own} 件是你自己的申訴，不能自己審核", messages.WARNING
+            )
         return count
 
     @admin.action(description="審核通過（帳號停權申訴會一併解除停權）")

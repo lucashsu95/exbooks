@@ -124,6 +124,8 @@ class ViolationService:
         Returns:
             Violation: 建立的違規處分
         """
+        if created_by is not None and created_by.pk == user.pk:
+            raise ValidationError("不能對自己開立處分")
         if action_type == Violation.ActionType.TEMPORARY_SUSPENSION:
             low, high = TEMPORARY_SUSPENSION_DAYS_RANGE
             if suspension_days is None or not low <= suspension_days <= high:
@@ -180,6 +182,8 @@ class ViolationService:
             violation: 要解除的違規處分
             lifted_by: 解除者
         """
+        if lifted_by is not None and lifted_by.pk == violation.user_id:
+            raise ValidationError("不能解除自己的處分")
         with transaction.atomic():
             violation.lift(lifted_by)
             profile = sync_suspension(violation.user)

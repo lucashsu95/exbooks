@@ -400,6 +400,8 @@ def _create_deal(
         book_set = shared_book.book_set
 
     responder = _get_responder(shared_book, deal_type)
+    # 申請者已在 validate_deal_applicant 查過；回應者停權中也不能對他的書申請（#16）
+    assert_deal_parties_not_suspended(deal_type, None, [responder])
 
     # 計算借期與到期日（僅 LN/TF 需要）
     # 借期在申請時鎖定在交易上（#11）：之後 owner 改書籍借期不影響這筆交易；
@@ -659,8 +661,6 @@ def accept_deal(deal):
     Raises:
         ValidationError: 如果狀態轉換不允許
     """
-    if deal.deal_type in SUSPENSION_BLOCKED_DEAL_TYPES and is_suspended(deal.responder, fresh=True):
-        raise ValidationError(SUSPENDED_MESSAGE)
     logger.info("accept_deal", extra={"deal_id": deal.id})
     # 借閱類交易先鎖申請者 profile，再鎖交易與書（#26，見 _lock_borrower_profile）。
     # 交易類別建立後不會變，用傳進來的物件判斷即可，不先查資料庫
@@ -668,6 +668,11 @@ def accept_deal(deal):
         _lock_borrower_profile(deal.applicant_id)
     # 行鎖：確保接受流程原子性，防止併發接受 (Phase 1-4)
     deal = _lock_deal_and_book(deal)
+    # 停權檢查放在鎖之後（停權查詢是一般讀取，放前面會凍結 MySQL 的畫面），
+    # 雙方都要查：申請者停權中的借閱、轉讓也不能被接受（#16）
+    assert_deal_parties_not_suspended(
+        deal.deal_type, deal.responder, [deal.applicant]
+    )
 
     if not can_proceed(deal.accept):
         raise ValidationError("只有「已請求」狀態的交易可以接受")
@@ -834,6 +839,9 @@ def complete_meeting(deal, actor):
     field = _meeting_confirm_field(deal, actor)
     if field is None:
         raise PermissionDenied("只有交易雙方可以確認面交")
+    # 接受後才停權的一方，借閱、轉讓不能完成面交拿到書（#16）
+    other = deal.responder if actor == deal.applicant else deal.applicant
+    assert_deal_parties_not_suspended(deal.deal_type, actor, [other])
     if getattr(deal, field):
         raise ValidationError("您已確認過面交，正在等對方確認")
 
@@ -849,7 +857,6 @@ def complete_meeting(deal, actor):
             actor=actor,
             metadata={"deal_type": deal.deal_type},
         )
-        other = deal.responder if actor == deal.applicant else deal.applicant
         transaction.on_commit(
             lambda: notify_meeting_confirmed_by_other(deal, actor, other)
         )
@@ -1244,6 +1251,24 @@ def confirm_return(deal, confirmed_by, force=False):
 # 停權中不能發起或接受的交易類型：借閱、轉讓。
 # 返還（RS）、回歸（RG）、例外處理（EX）是讓書回到原處的流程，停權中仍可進行。
 SUSPENSION_BLOCKED_DEAL_TYPES = (Deal.DealType.LOAN, Deal.DealType.TRANSFER)
+
+OTHER_PARTY_SUSPENDED_MESSAGE = "對方帳號目前停權中，暫時不能進行借閱或轉讓。"
+
+
+def assert_deal_parties_not_suspended(deal_type, actor, others):
+    """
+    借閱、轉讓的雙方都不能是停權中（#16）。
+
+    actor 是這次操作的人，停權時顯示停權說明；others 是交易另一方，
+    停權時顯示對方停權。其他交易類別（返還、回歸、例外處理）不擋。
+    """
+    if deal_type not in SUSPENSION_BLOCKED_DEAL_TYPES:
+        return
+    if actor is not None and is_suspended(actor, fresh=True):
+        raise ValidationError(SUSPENDED_MESSAGE)
+    for user in others:
+        if user is not None and is_suspended(user, fresh=True):
+            raise ValidationError(OTHER_PARTY_SUSPENDED_MESSAGE)
 
 
 def cancel_pending_deals_for_suspension(user):

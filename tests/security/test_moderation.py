@@ -481,3 +481,203 @@ def test_banned_group_migration():
     # restricted（限制借閱）不動
     assert limited.groups.filter(name="restricted").exists()
     assert not Violation.objects.filter(user=limited).exists()
+
+
+# ---------------------------------------------------------------------------
+# 複查必修 1：停權中的管理員不能進後台、不能處理自己
+# ---------------------------------------------------------------------------
+class TestSuspendedStaff:
+    def test_suspended_staff_cannot_open_admin(self):
+        staff = UserFactory(is_staff=True, is_superuser=True)
+        _suspend(staff)
+        client = Client()
+        client.force_login(staff)
+        response = client.get("/admin/")
+        assert response.status_code == 302
+        assert response["Location"] == reverse("accounts:suspended")
+        response = client.get(reverse("admin:accounts_violation_changelist"))
+        assert response["Location"] == reverse("accounts:suspended")
+
+    def test_active_staff_can_open_admin(self):
+        staff = UserFactory(is_staff=True, is_superuser=True)
+        client = Client()
+        client.force_login(staff)
+        assert client.get("/admin/").status_code == 200
+
+    def test_cannot_review_own_appeal(self):
+        staff = UserFactory(is_staff=True)
+        _suspend(staff)
+        appeal = appeal_service.create_appeal(
+            staff, Appeal.AppealType.ACCOUNT_SUSPENSION, "停權申訴", LONG_TEXT
+        )
+        appeal_service.submit_for_review(appeal.id)
+        with pytest.raises(ValidationError, match="自己"):
+            appeal_service.review_appeal(appeal.id, staff, "approve")
+        assert _profile(staff).is_suspended is True
+
+    def test_cannot_create_or_lift_own_violation(self):
+        staff = UserFactory(is_staff=True)
+        with pytest.raises(ValidationError, match="自己"):
+            _suspend(staff, admin=staff)
+        violation = _suspend(staff)
+        with pytest.raises(ValidationError, match="自己"):
+            ViolationService.lift_violation(violation, staff)
+        assert _profile(staff).is_suspended is True
+
+    def test_admin_actions_skip_own_records(self):
+        staff = UserFactory(is_staff=True, is_superuser=True)
+        request = RequestFactory().post("/admin/")
+        request.user = staff
+        request._messages = _NullMessages()
+        site = AdminSite()
+
+        violation = _suspend(staff)
+        ViolationAdmin(Violation, site).lift_violation(
+            request, Violation.objects.filter(pk=violation.pk)
+        )
+        violation.refresh_from_db()
+        assert violation.is_active is True
+
+        appeal = appeal_service.create_appeal(
+            staff, Appeal.AppealType.ACCOUNT_SUSPENSION, "停權申訴", LONG_TEXT
+        )
+        appeal_service.submit_for_review(appeal.id)
+        AppealAdmin(Appeal, site).mark_approved(
+            request, Appeal.objects.filter(pk=appeal.pk)
+        )
+        appeal.refresh_from_db()
+        assert appeal.status == Appeal.Status.UNDER_REVIEW
+
+    def test_violation_admin_form_rejects_self(self):
+        staff = UserFactory(is_staff=True, is_superuser=True)
+        form_class = ViolationAdminForm
+        form_class.current_user = staff
+        try:
+            form = form_class(
+                data={
+                    "user": staff.pk,
+                    "action_type": Violation.ActionType.WARNING,
+                    "severity": Violation.Severity.MINOR,
+                    "violation_type": Violation.ViolationType.OTHER,
+                    "description": "對自己開立",
+                    "is_active": True,
+                    "created_by": staff.pk,
+                }
+            )
+            assert not form.is_valid()
+            assert "user" in form.errors
+        finally:
+            form_class.current_user = None
+
+
+# ---------------------------------------------------------------------------
+# 複查必修 2：申訴駁回或取消後重新申訴，核准要能解除停權
+# ---------------------------------------------------------------------------
+class TestReAppeal:
+    def _appeal(self, user):
+        return appeal_service.create_appeal(
+            user, Appeal.AppealType.ACCOUNT_SUSPENSION, "停權申訴", LONG_TEXT
+        )
+
+    def test_reappeal_after_reject_can_lift(self):
+        user = UserFactory()
+        admin = UserFactory(is_staff=True)
+        violation = _suspend(user, admin)
+        first = self._appeal(user)
+        appeal_service.submit_for_review(first.id)
+        appeal_service.review_appeal(first.id, admin, "reject")
+
+        second = self._appeal(user)
+        violation.refresh_from_db()
+        assert violation.related_appeal_id == second.id
+        appeal_service.submit_for_review(second.id)
+        appeal_service.review_appeal(second.id, admin, "approve")
+        violation.refresh_from_db()
+        assert violation.is_active is False
+        assert _profile(user).is_suspended is False
+
+    def test_reappeal_after_cancel_can_lift(self):
+        user = UserFactory()
+        admin = UserFactory(is_staff=True)
+        violation = _suspend(user, admin)
+        first = self._appeal(user)
+        appeal_service.cancel_appeal(first.id, user)
+
+        second = self._appeal(user)
+        appeal_service.submit_for_review(second.id)
+        appeal_service.review_appeal(second.id, admin, "approve")
+        violation.refresh_from_db()
+        assert violation.is_active is False
+        assert _profile(user).is_suspended is False
+
+    def test_pending_appeal_keeps_its_link(self):
+        user = UserFactory()
+        admin = UserFactory(is_staff=True)
+        violation = _suspend(user, admin)
+        first = self._appeal(user)
+        self._appeal(user)
+        violation.refresh_from_db()
+        assert violation.related_appeal_id == first.id
+
+
+# ---------------------------------------------------------------------------
+# 複查必修 3：借閱、轉讓雙方都不能是停權中
+# ---------------------------------------------------------------------------
+def _suspend_directly(user):
+    """直接寫入處分、不走取消流程，模擬處分開立後才走到的交易步驟。"""
+    Violation.objects.create(
+        user=user,
+        action_type=Violation.ActionType.PERMANENT_SUSPENSION,
+        severity=Violation.Severity.SEVERE,
+        violation_type=Violation.ViolationType.OTHER,
+        description="直接寫入的處分，不走取消流程",
+    )
+    sync_suspension(user)
+
+
+class TestBothPartiesChecked:
+    def _loan(self):
+        owner = UserFactory()
+        applicant = UserFactory()
+        book = SharedBookFactory(owner=owner, status="T", transferability="RETURN")
+        return create_deal(applicant, book, Deal.DealType.LOAN), owner, applicant
+
+    def test_cannot_request_suspended_owners_book(self):
+        owner = UserFactory()
+        _suspend(owner)
+        book = SharedBookFactory(owner=owner, status="T", transferability="RETURN")
+        with pytest.raises(ValidationError, match="對方帳號"):
+            create_deal(UserFactory(), book, Deal.DealType.LOAN)
+
+    def test_cannot_accept_when_applicant_suspended(self):
+        deal, owner, applicant = self._loan()
+        _suspend_directly(applicant)
+        deal.refresh_from_db()
+        with pytest.raises(ValidationError, match="對方帳號"):
+            accept_deal(deal)
+        deal.refresh_from_db()
+        assert deal.status == Deal.Status.REQUESTED
+
+    def test_cannot_complete_meeting_when_other_side_suspended(self):
+        from deals.services.deal_service import complete_meeting
+
+        deal, owner, applicant = self._loan()
+        accept_deal(deal)
+        _suspend_directly(applicant)
+        deal.refresh_from_db()
+        with pytest.raises(ValidationError, match="對方帳號"):
+            complete_meeting(deal, owner)
+        with pytest.raises(ValidationError, match="停權中"):
+            complete_meeting(deal, applicant)
+        deal.refresh_from_db()
+        assert deal.status == Deal.Status.RESPONDED
+
+    def test_return_still_allowed_with_suspended_owner(self):
+        owner = UserFactory()
+        keeper = UserFactory()
+        book = SharedBookFactory(
+            owner=owner, keeper=keeper, status="R", transferability="RETURN"
+        )
+        _suspend(owner)
+        deal = create_deal(keeper, book, Deal.DealType.RESTORE)
+        assert deal.status == Deal.Status.REQUESTED
