@@ -37,6 +37,9 @@ from deals.services.notification_service import (
     notify_book_overdue,
     notify_meeting_confirmed_by_other,
 )
+from django.db.models import Q
+
+from accounts.services.suspension_check import SUSPENDED_MESSAGE, is_suspended
 
 logger = logging.getLogger(__name__)
 
@@ -181,8 +184,10 @@ def validate_deal_applicant(applicant, shared_book, deal_type):
 
     Raises:
         PermissionDenied: applicant 不是該類型的合法發起者
-        ValidationError: LG/TF 對自己的書（BR-10）
+        ValidationError: LG/TF 對自己的書（BR-10）、停權中申請借閱或轉讓（#16）
     """
+    if deal_type in SUSPENSION_BLOCKED_DEAL_TYPES and is_suspended(applicant, fresh=True):
+        raise ValidationError(SUSPENDED_MESSAGE)
     if deal_type == Deal.DealType.REGRESS:
         if applicant != shared_book.owner:
             raise PermissionDenied("只有擁有者可以發起回歸（收回借出書籍）交易")
@@ -541,6 +546,8 @@ def accept_deal(deal):
     Raises:
         ValidationError: 如果狀態轉換不允許
     """
+    if deal.deal_type in SUSPENSION_BLOCKED_DEAL_TYPES and is_suspended(deal.responder, fresh=True):
+        raise ValidationError(SUSPENDED_MESSAGE)
     logger.info("accept_deal", extra={"deal_id": deal.id})
     # 行鎖：確保接受流程原子性，防止併發接受 (Phase 1-4)
     deal = _lock_deal_and_book(deal)
@@ -1108,3 +1115,49 @@ def confirm_return(deal, confirmed_by, force=False):
         )
 
     return deal
+
+
+# ============================================================================
+# 停權（#16）
+# ============================================================================
+
+# 停權中不能發起或接受的交易類型：借閱、轉讓。
+# 返還（RS）、回歸（RG）、例外處理（EX）是讓書回到原處的流程，停權中仍可進行。
+SUSPENSION_BLOCKED_DEAL_TYPES = (Deal.DealType.LOAN, Deal.DealType.TRANSFER)
+
+
+def cancel_pending_deals_for_suspension(user):
+    """
+    使用者被停權時，取消他參與、還沒面交的借閱／轉讓交易，並通知對方。
+
+    - 申請中：他是申請者就取消申請，他是回應者就婉拒
+    - 已回應：以他的身分走面交前取消
+    已面交的交易保留，讓書可以完成歸還。
+
+    Returns:
+        int: 取消的交易數
+    """
+    pending = (
+        Deal.objects.filter(
+            deal_type__in=SUSPENSION_BLOCKED_DEAL_TYPES,
+            status__in=[Deal.Status.REQUESTED, Deal.Status.RESPONDED],
+        )
+        .filter(Q(applicant=user) | Q(responder=user))
+        .select_related("shared_book")
+    )
+    count = 0
+    for deal in pending:
+        if deal.status == Deal.Status.REQUESTED:
+            if deal.applicant_id == user.pk:
+                cancel_deal(deal)
+            else:
+                decline_deal(deal)
+        else:
+            cancel_before_meeting(deal, user)
+        count += 1
+    if count:
+        logger.info(
+            "pending deals cancelled for suspension",
+            extra={"user_id": user.pk, "count": count},
+        )
+    return count

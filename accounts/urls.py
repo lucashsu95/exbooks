@@ -15,6 +15,7 @@ urlpatterns = [
     path("profile/<int:user_id>/ratings/", views.user_ratings, name="user_ratings"),
     # 補填 birth_date 流程
     path("complete-profile/", views.complete_profile, name="complete_profile"),
+    path("suspended/", views.suspended, name="suspended"),
     # 申訴相關路由
     path("appeals/", views.appeal_list, name="appeal_list"),
     path("appeals/new/", views.appeal_create, name="appeal_create"),

@@ -11,7 +11,8 @@ from django.db import transaction
 from django.utils import timezone
 from django_fsm import can_proceed
 
-from accounts.models import Appeal
+from accounts.models import Appeal, Violation
+from accounts.services.violation_service import SUSPENSION_ACTIONS, sync_suspension
 from deals.models import Notification
 from deals.services.notification_service import notify
 
@@ -48,6 +49,9 @@ def create_appeal(user, appeal_type, title, description, evidence=None):
         description=description,
         evidence=evidence,
     )
+
+    if appeal_type == Appeal.AppealType.ACCOUNT_SUSPENSION:
+        _link_active_suspensions(user, appeal)
 
     # 發送通知給用戶確認
     notify(
@@ -136,6 +140,14 @@ def review_appeal(appeal_id, reviewer, decision, notes=""):
     appeal.resolved_at = timezone.now()
     appeal.save()
 
+    # 帳號停權申訴核准：解除這筆申訴所針對的停權處分，再重算停權狀態（#16）。
+    # 駁回不動處分；其他類型的申訴只改狀態。
+    if (
+        decision == "approve"
+        and appeal.appeal_type == Appeal.AppealType.ACCOUNT_SUSPENSION
+    ):
+        _lift_appealed_suspensions(appeal, reviewer)
+
     # 發送審核結果通知
     notify(
         recipient=appeal.user,
@@ -153,6 +165,42 @@ def review_appeal(appeal_id, reviewer, decision, notes=""):
         },
     )
     return appeal
+
+
+def _active_suspensions(user):
+    return Violation.objects.filter(
+        user=user, is_active=True, action_type__in=SUSPENSION_ACTIONS
+    )
+
+
+def _link_active_suspensions(user, appeal):
+    """帳號停權申訴送出時，記下它針對的是哪幾筆生效中的停權處分。"""
+    _active_suspensions(user).filter(related_appeal__isnull=True).update(
+        related_appeal=appeal
+    )
+
+
+def _lift_appealed_suspensions(appeal, reviewer):
+    """解除申訴針對的停權處分。
+
+    舊資料沒有連結時，改解除申訴送出前就存在的停權處分；
+    申訴之後才開的新處分不在這次申訴範圍內，不會被一起解除。
+    """
+    targets = _active_suspensions(appeal.user).filter(related_appeal=appeal)
+    if not targets.exists():
+        targets = _active_suspensions(appeal.user).filter(
+            related_appeal__isnull=True, created_at__lte=appeal.created_at
+        )
+    lifted_ids = []
+    for violation in targets.select_for_update():
+        violation.lift(reviewer)
+        lifted_ids.append(violation.id)
+    sync_suspension(appeal.user)
+    logger.info(
+        "suspensions lifted by appeal",
+        extra={"appeal_id": appeal.id, "violation_ids": lifted_ids},
+    )
+    return lifted_ids
 
 
 def get_user_appeals(user, status=None):

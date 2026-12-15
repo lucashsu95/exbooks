@@ -308,12 +308,11 @@ class TestSuspendedUserAccess(TestCase):
         self.user.profile.save()
 
     def test_profile_update_suspended_user(self):
-        """停權使用者無法更新個人檔案"""
+        """停權使用者開編輯頁會被導到停權說明頁（#16）"""
         self.client.force_login(self.user)
         response = self.client.get(reverse("accounts:profile_edit"))
 
-        # 停權使用者仍可訪問編輯頁面，但提交時可能被拒絕
-        self.assertEqual(response.status_code, 200)
+        self.assertRedirects(response, reverse("accounts:suspended"))
 
     def test_settings_suspended_user(self):
         """停權使用者無法訪問設定頁面 (設定頁面不存在)"""
