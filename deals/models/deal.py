@@ -293,6 +293,38 @@ class Deal(FSMModelMixin, UpdatableModel):
 
     @transition(
         field=status,
+        source=Status.RESPONDED,
+        target=Status.CANCELLED,
+    )
+    def cancel_before_meeting(self):
+        """
+        已回應、面交還沒完成時，交易任一方取消（面交卡住時的出口）。
+
+        狀態轉換：RESPONDED → CANCELLED
+        副作用：
+        - LN/TF/RG：書從「已被預約」還原為「可移轉」
+        - RS：接受時沒動書，維持不動
+        - EX：書從「例外狀況」還原（同取消申請）
+
+        呼叫端（deal_service.cancel_before_meeting）負責鎖住並重讀書籍、發通知。
+        """
+        logger.info("FSM transition", extra={
+            "model": self.__class__.__name__,
+            "pk": str(self.pk),
+            "from": self.status,
+            "to": Deal.Status.CANCELLED,
+        })
+        shared_book = self.shared_book
+        if (
+            self.deal_type in ACCEPT_RESERVES_BOOK
+            and shared_book.status == SharedBook.Status.RESERVED
+        ):
+            shared_book.release_reservation()
+            shared_book.save(update_fields=["status", "updated_at"])
+        self._restore_book_from_exception()
+
+    @transition(
+        field=status,
         source=Status.REQUESTED,
         target=Status.CANCELLED,
     )

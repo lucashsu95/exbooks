@@ -62,6 +62,8 @@ rules.add_perm("deals.can_decline_deal", is_responder)
 rules.add_perm("deals.can_cancel_deal", is_applicant)
 
 rules.add_perm("deals.can_complete_meeting", is_involved)
+# 面交卡住時的出口：已回應、還沒完成面交的交易，雙方任一方都可以取消
+rules.add_perm("deals.can_cancel_before_meeting", is_involved)
 rules.add_perm("deals.can_send_message", is_deal_party)
 rules.add_perm("deals.can_rate_deal", is_involved)
 

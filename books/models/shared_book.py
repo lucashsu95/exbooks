@@ -306,6 +306,24 @@ class SharedBook(FSMModelMixin, UpdatableModel):
     @transition(
         field=status,
         source=Status.RESERVED,
+        target=Status.TRANSFERABLE,
+    )
+    def release_reservation(self):
+        """
+        取消預約（由面交前取消交易觸發）。
+
+        狀態轉換：RESERVED → TRANSFERABLE
+        """
+        logger.info("FSM transition", extra={
+            "model": self.__class__.__name__,
+            "pk": str(self.pk),
+            "from": self.status,
+            "to": SharedBook.Status.TRANSFERABLE,
+        })
+
+    @transition(
+        field=status,
+        source=Status.RESERVED,
         target=Status.OCCUPIED,
     )
     def mark_as_borrowed(self):

@@ -32,6 +32,7 @@ from books.services.photo_service import (
 from deals.models import Deal, DealMessage, ExchangeEvent
 from deals.services.exchange_event_service import record_exchange_event
 from deals.services.notification_service import (
+    notify_deal_cancelled,
     notify_deal_requested,
     notify_book_overdue,
     notify_meeting_confirmed_by_other,
@@ -764,6 +765,52 @@ def complete_meeting(deal, actor):
             "deal_type": deal.deal_type,
         },
     )
+    return deal
+
+
+@transaction.atomic
+def cancel_before_meeting(deal, actor):
+    """
+    已回應、面交還沒完成時，交易任一方取消（#4 面交卡住時的出口）。
+
+    面交要雙方都確認才算完成；一方一直不確認時，任一方都可以取消，
+    書回到交易前的狀態（見 Deal.cancel_before_meeting），不會有人被硬塞書。
+
+    依統一鎖序（先交易後書籍）鎖住後重讀再檢查狀態：
+    對方剛好按下確認、面交已完成時，取消會被擋下。
+
+    Raises:
+        PermissionDenied: actor 不是交易雙方
+        ValidationError: 交易不是「已回應」
+    """
+    logger.info(
+        "cancel_before_meeting",
+        extra={"deal_id": deal.id, "actor_id": getattr(actor, "id", None)},
+    )
+    deal = _lock_deal_and_book(deal)
+    if deal.status != Deal.Status.RESPONDED:
+        raise ValidationError("只有「已回應」、還沒完成面交的交易可以取消")
+    if _meeting_confirm_field(deal, actor) is None:
+        raise PermissionDenied("只有交易雙方可以取消")
+
+    deal.cancel_before_meeting()
+    deal.save()
+
+    record_exchange_event(
+        shared_book=deal.shared_book,
+        event_type=ExchangeEvent.EventType.DEAL_CANCELLED_BEFORE_MEETING,
+        deal=deal,
+        actor=actor,
+        metadata={
+            "deal_type": deal.deal_type,
+            "book_status": deal.shared_book.status,
+            "applicant_meeting_confirmed": bool(deal.applicant_meeting_confirmed_at),
+            "responder_meeting_confirmed": bool(deal.responder_meeting_confirmed_at),
+        },
+    )
+    transaction.on_commit(lambda: notify_deal_cancelled(deal, actor))
+
+    logger.debug("deal cancelled before meeting", extra={"deal_id": deal.id})
     return deal
 
 

@@ -2,6 +2,7 @@
 交易確認矩陣回歸測試（核對報告 #4、#5）。
 
 #4 面交要雙方都確認才算完成，不接受單方確認。
+   一方一直不確認時，已回應的交易雙方任一方都可以取消，書回到交易前的狀態。
 #5 傳遞交易（TF）的交出方不能用確認歸還把書從現任持有者手上抽回；
    TF 結案永遠不動書，且要等借期到了、書轉回可移轉後才能結案。
 
@@ -14,9 +15,11 @@ from unittest.mock import patch
 
 import pytest
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.db.models import QuerySet
 from django.urls import reverse
 from django.utils import timezone
 from django_fsm import can_proceed
+from rest_framework.test import APIClient
 
 from books.models import SharedBook
 from books.services.book_service import list_book
@@ -24,6 +27,7 @@ from deals.models import Deal, ExchangeEvent, Notification
 from deals.services.deal_service import (
     accept_deal,
     can_confirm_return,
+    cancel_before_meeting,
     complete_meeting,
     confirm_return,
     create_deal,
@@ -184,6 +188,153 @@ class TestMeetingNeedsBothSides:
         assert "對方已確認面交，您確認後面交即完成" in page
         client.post(url)
         assert _deal(deal.pk).status == Deal.Status.MEETED
+
+
+# ============================================================
+# #4 面交卡住時的出口：已回應的交易雙方都能取消
+# ============================================================
+
+
+class TestCancelBeforeMeeting:
+    @pytest.mark.parametrize("who", ["applicant", "responder"])
+    def test_either_side_cancels_loan_and_book_is_relisted(self, who):
+        deal, owner, reader = _accepted_loan()
+        complete_meeting(deal, owner)  # owner 說面交了，reader 一直不按
+        actor = reader if who == "applicant" else owner
+
+        deal = cancel_before_meeting(_deal(deal.pk), actor)
+
+        assert deal.status == Deal.Status.CANCELLED
+        book = _book(deal.shared_book_id)
+        assert book.status == SharedBook.Status.TRANSFERABLE
+        assert book.keeper == owner
+        assert ExchangeEvent.objects.filter(
+            deal=deal,
+            event_type=ExchangeEvent.EventType.DEAL_CANCELLED_BEFORE_MEETING,
+            actor=actor,
+        ).exists()
+        other = owner if actor == reader else reader
+        assert Notification.objects.filter(
+            recipient=other, deal=deal, notification_type="DEAL_CANCELLED"
+        ).exists()
+
+        # 書可以再被借（沒有變成新死路）
+        again = create_deal(UserFactory(), book, Deal.DealType.LOAN)
+        accept_deal(again)
+        assert _book(book.pk).status == SharedBook.Status.RESERVED
+
+    def test_transfer_cancel_keeps_book_with_giver(self):
+        tf1, owner, reader1 = _transferred(days=7)
+        with days_later(8):
+            process_book_due(_deal(tf1.pk))
+        reader2 = UserFactory()
+        tf2 = create_deal(reader2, _book(tf1.shared_book_id), Deal.DealType.TRANSFER)
+        accept_deal(tf2)
+
+        cancel_before_meeting(_deal(tf2.pk), reader2)
+
+        book = _book(tf1.shared_book_id)
+        assert book.status == SharedBook.Status.TRANSFERABLE
+        assert book.keeper == reader1
+
+    def test_restore_cancel_keeps_book_restorable(self):
+        book, owner = _listed_book()
+        reader = UserFactory()
+        ln = create_deal(reader, book, Deal.DealType.LOAN)
+        accept_deal(ln)
+        meet(ln)
+        with days_later(8):
+            process_book_due(_deal(ln.pk))
+        rs = create_deal(reader, _book(book.pk), Deal.DealType.RESTORE)
+        accept_deal(rs)
+
+        cancel_before_meeting(_deal(rs.pk), owner)
+
+        b = _book(book.pk)
+        assert b.status == SharedBook.Status.RESTORABLE
+        assert b.keeper == reader
+        # 持有者可以重新發起返還
+        rs2 = create_deal(reader, b, Deal.DealType.RESTORE)
+        accept_deal(rs2)
+        meet(rs2)
+        assert _book(book.pk).keeper == owner
+
+    def test_exception_cancel_restores_book(self):
+        book, owner = _listed_book()
+        reader = UserFactory()
+        ln = create_deal(reader, book, Deal.DealType.LOAN)
+        accept_deal(ln)
+        meet(ln)
+        ex = create_exception(_book(book.pk), reader, "書弄丟了")
+        accept_deal(ex)
+        assert _book(book.pk).status == SharedBook.Status.EXCEPTION
+
+        cancel_before_meeting(_deal(ex.pk), reader)
+
+        b = _book(book.pk)
+        assert b.status == SharedBook.Status.OCCUPIED
+        assert b.keeper == reader
+
+    def test_cannot_cancel_after_meeting(self):
+        deal, owner, reader = _accepted_loan()
+        meet(deal)
+        with pytest.raises(ValidationError, match="還沒完成面交"):
+            cancel_before_meeting(_deal(deal.pk), reader)
+        assert _book(deal.shared_book_id).keeper == reader
+
+    def test_requested_deal_uses_normal_cancel(self):
+        book, owner = _listed_book()
+        deal = create_deal(UserFactory(), book, Deal.DealType.LOAN)
+        with pytest.raises(ValidationError, match="已回應"):
+            cancel_before_meeting(deal, owner)
+        assert _deal(deal.pk).status == Deal.Status.REQUESTED
+
+    def test_outsider_cannot_cancel(self):
+        deal, owner, reader = _accepted_loan()
+        with pytest.raises(PermissionDenied):
+            cancel_before_meeting(deal, UserFactory())
+        assert _deal(deal.pk).status == Deal.Status.RESPONDED
+
+    def test_locks_deal_then_book(self):
+        deal, owner, reader = _accepted_loan()
+        locked = []
+        original = QuerySet.select_for_update
+
+        def spy(self, *args, **kwargs):
+            locked.append(self.model)
+            return original(self, *args, **kwargs)
+
+        with patch.object(QuerySet, "select_for_update", spy):
+            cancel_before_meeting(_deal(deal.pk), reader)
+        assert locked[:2] == [Deal, SharedBook]
+
+    def test_web_cancel(self, client):
+        deal, owner, reader = _accepted_loan()
+        client.force_login(reader)
+        page = client.get(reverse("deals:detail", kwargs={"pk": deal.pk})).content.decode()
+        assert "面交沒有完成，取消交易" in page
+
+        client.post(reverse("deals:cancel_before_meeting", kwargs={"pk": deal.pk}))
+
+        assert _deal(deal.pk).status == Deal.Status.CANCELLED
+        assert _book(deal.shared_book_id).status == SharedBook.Status.TRANSFERABLE
+
+    def test_web_outsider_gets_404(self, client):
+        deal, owner, reader = _accepted_loan()
+        client.force_login(UserFactory())
+        res = client.post(reverse("deals:cancel_before_meeting", kwargs={"pk": deal.pk}))
+        assert res.status_code == 404
+        assert _deal(deal.pk).status == Deal.Status.RESPONDED
+
+    def test_api_cancel(self):
+        deal, owner, reader = _accepted_loan()
+        api = APIClient()
+        api.force_authenticate(owner)
+        res = api.post(
+            reverse("deals:deal-cancel-before-meeting", kwargs={"pk": deal.pk})
+        )
+        assert res.status_code == 200
+        assert _deal(deal.pk).status == Deal.Status.CANCELLED
 
 
 # ============================================================

@@ -299,6 +299,16 @@
                                 </button>
                             </form>
                         {% endif %}
+                        <form method="post"
+                              action="{% url 'deals:cancel_before_meeting' deal.id %}">
+                            {% csrf_token %}
+                            <button type="submit"
+                                    onclick="return confirm('{% trans "確定要取消這筆交易嗎？\\n\\n取消後書會回到交易前的狀態，對方會收到通知。" %}')"
+                                    class="w-full bg-white text-slate-500 font-black py-2.5 sm:py-4 rounded-2xl border-2 border-slate-100 flex items-center justify-center gap-2 active:scale-[0.97] transition-all hover:bg-slate-50">
+                                <span class="material-symbols-outlined text-xl sm:text-2xl leading-none">event_busy</span>
+                                {% trans "面交沒有完成，取消交易" %}
+                            </button>
+                        </form>
                     {% elif deal.status == 'M' %}
                         {% if deal.shared_book.transferability == 'RETURN' and is_responder %}
                             {% if deal.both_parties_rated %}

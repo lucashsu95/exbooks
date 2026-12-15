@@ -273,6 +273,28 @@ def deal_cancel(request, pk):
 
 @login_required
 @require_POST
+def deal_cancel_before_meeting(request, pk):
+    """已回應、面交還沒完成時，交易任一方取消。"""
+    deal = get_object_or_404(Deal, pk=pk)
+    _require_deal_party(request, deal)
+
+    if not request.user.has_perm("deals.can_cancel_before_meeting", deal):
+        logger.warning("deal_cancel_before_meeting forbidden", extra={"user_id": request.user.pk, "deal_id": str(pk)})
+        messages.error(request, "您無權取消此交易。")
+        return redirect("deals:detail", pk)
+
+    try:
+        deal_service.cancel_before_meeting(deal, actor=request.user)
+        logger.info("deal_cancel_before_meeting", extra={"user_id": request.user.pk, "deal_id": str(pk)})
+        messages.success(request, "交易已取消，書已回到交易前的狀態。")
+    except Exception as e:
+        logger.exception("deal_cancel_before_meeting failed", extra={"user_id": request.user.pk, "deal_id": str(pk)})
+        messages.error(request, service_error_message(e))
+    return redirect("deals:detail", pk)
+
+
+@login_required
+@require_POST
 def deal_complete_meeting(request, pk):
     """確認面交完成。"""
     deal = get_object_or_404(Deal, pk=pk)
