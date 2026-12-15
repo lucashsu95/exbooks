@@ -1,11 +1,19 @@
 import json
 import logging
+from urllib.parse import quote
 
+from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.models import User
 from django.db.models import Q
-from django.http import HttpResponse, HttpResponseForbidden, JsonResponse
+from django.http import (
+    FileResponse,
+    Http404,
+    HttpResponse,
+    HttpResponseForbidden,
+    JsonResponse,
+)
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 
@@ -246,6 +254,41 @@ def appeal_detail(request, appeal_id):
         logger.warning("appeal_detail forbidden", extra={"user_id": request.user.pk, "appeal_id": str(appeal_id), "owner_id": appeal.user.pk})
         return HttpResponseForbidden("您無權查看此申訴")
     return render(request, "accounts/appeal_detail.html", {"appeal": appeal})
+
+
+@login_required
+def appeal_evidence(request, appeal_id):
+    """
+    申訴證據檔下載（需權限）。
+    - 只有申訴人本人，或有申訴檢視權限的管理者（accounts.view_appeal）可以看。
+    - 證據檔不走公開的 /media/（nginx 已擋 appeals/），權限通過後用
+      X-Accel-Redirect 交給 nginx 的 /internal-media/ 內部轉發；DEBUG 時直接由 Django 回傳。
+    """
+    appeal = get_object_or_404(Appeal, id=appeal_id)
+    if appeal.user_id != request.user.pk and not request.user.has_perm(
+        "accounts.view_appeal"
+    ):
+        logger.warning(
+            "appeal_evidence forbidden",
+            extra={"user_id": request.user.pk, "appeal_id": str(appeal_id)},
+        )
+        return HttpResponseForbidden("您無權查看此申訴")
+    if not appeal.evidence:
+        raise Http404
+
+    if settings.DEBUG:
+        try:
+            return FileResponse(appeal.evidence.open("rb"))
+        except Exception:
+            logger.exception(
+                "appeal_evidence file not found", extra={"appeal_id": str(appeal_id)}
+            )
+            raise Http404
+
+    response = HttpResponse()
+    # 舊資料可能是中文原始檔名，header 只能放 ASCII，先做 URL 編碼（nginx 會解回來）
+    response["X-Accel-Redirect"] = f"/internal-media/{quote(appeal.evidence.name)}"
+    return response
 
 
 @login_required

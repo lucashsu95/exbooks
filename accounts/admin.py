@@ -1,5 +1,6 @@
 from django.contrib import admin, messages
 from django.contrib.auth.models import Group
+from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import format_html
 
@@ -339,17 +340,27 @@ class AppealAdmin(admin.ModelAdmin):
     list_filter = ["status", "appeal_type", "created_at"]
     search_fields = ["id", "user__email", "title", "description"]
     list_select_related = ["user", "resolved_by"]
-    readonly_fields = ["id", "created_at", "updated_at", "resolved_at"]
+    readonly_fields = ["id", "created_at", "updated_at", "resolved_at", "evidence_link"]
     ordering = ["-created_at"]
 
     fieldsets = (
         ("基本資訊", {"fields": ("id", "user", "appeal_type", "status")}),
-        ("內容", {"fields": ("title", "description", "evidence")}),
+        ("內容", {"fields": ("title", "description", "evidence_link")}),
         ("審核", {"fields": ("resolution_notes", "resolved_by", "resolved_at")}),
         ("系統", {"fields": ("created_at", "updated_at"), "classes": ["collapse"]}),
     )
 
     actions = ["mark_under_review", "mark_approved", "mark_rejected"]
+
+    @admin.display(description="證據文件")
+    def evidence_link(self, obj):
+        # 證據檔不走公開 /media/，改連到有權限檢查的下載路徑
+        if not obj.evidence:
+            return "-"
+        return format_html(
+            '<a href="{}" target="_blank" rel="noopener">查看文件</a>',
+            reverse("accounts:appeal_evidence", args=[obj.pk]),
+        )
 
     @admin.action(description="標記為審核中")
     def mark_under_review(self, request, queryset):

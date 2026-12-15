@@ -46,3 +46,25 @@ class SharedBookSerializer(serializers.ModelSerializer):
         ]
         # owner / keeper / book_set 只能經 service 變更（發布、交易、書套管理）
         read_only_fields = ["status", "listed_at", "owner", "keeper", "book_set"]
+
+
+class PublicSharedBookSerializer(serializers.ModelSerializer):
+    """未登入看到的分享書冊：與公開書單頁（books/views_public.py）同一標準，
+    不含持有者身分（owner／keeper 的 id 與暱稱）、書套，以及常被預填成
+    取書地點與時間的 condition_description。"""
+
+    official_book = OfficialBookSerializer(read_only=True)
+
+    class Meta:
+        model = SharedBook
+        fields = [
+            "id",
+            "official_book",
+            "transferability",
+            "status",
+            "loan_duration_days",
+            "extend_duration_days",
+            "min_trust_level",
+            "listed_at",
+        ]
+        read_only_fields = fields

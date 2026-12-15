@@ -1,4 +1,7 @@
 import logging
+import re
+from pathlib import PurePosixPath
+from uuid import uuid4
 
 from django.conf import settings
 from django.db import models
@@ -10,6 +13,16 @@ from django.utils.translation import gettext_lazy as _
 from core.models import UpdatableModel, BaseModel
 
 logger = logging.getLogger(__name__)
+
+_EVIDENCE_EXT_RE = re.compile(r"[a-z0-9]{1,10}")
+
+
+def appeal_evidence_upload_path(instance, filename):
+    """申訴證據以隨機 UUID 命名，不保留原始檔名，路徑無法從檔名猜到。"""
+    ext = PurePosixPath(filename or "").suffix.lstrip(".").lower()
+    if not _EVIDENCE_EXT_RE.fullmatch(ext):
+        ext = "bin"
+    return f"appeals/{timezone.now():%Y/%m}/{uuid4().hex}.{ext}"
 
 
 class Violation(UpdatableModel):
@@ -164,7 +177,7 @@ class Appeal(FSMModelMixin, UpdatableModel):
     title = models.CharField(max_length=200, verbose_name=_("標題"))
     description = models.TextField(verbose_name=_("描述"))
     evidence = models.FileField(
-        upload_to="appeals/%Y/%m/",
+        upload_to=appeal_evidence_upload_path,
         blank=True,
         verbose_name=_("證據文件"),
     )

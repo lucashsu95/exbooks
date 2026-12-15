@@ -40,11 +40,12 @@ echo "Collecting static files..."
 python manage.py collectstatic --noinput
 
 echo "Starting Gunicorn..."
+# 不開 gunicorn access log：它會記下完整網址（含密碼重設、信箱驗證連結裡的 key）與 Referer。
+# 每個請求已由 core.middleware.request_logging 記錄（方法、遮罩後路徑、狀態、耗時、使用者）。
 exec gunicorn exbook.wsgi:application \
     --bind 0.0.0.0:8000 \
     --workers "${GUNICORN_WORKERS:-3}" \
     --worker-class gevent \
     --worker-connections 1000 \
     --timeout 120 \
-    --access-logfile - \
     --error-logfile -

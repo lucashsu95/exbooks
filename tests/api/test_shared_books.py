@@ -36,6 +36,7 @@ class TestSharedBookAPI:
         )
 
     def test_list_shared_books(self):
+        self.client.force_authenticate(user=self.user)
         url = reverse("books:shared-list")
         response = self.client.get(url)
         assert response.status_code == status.HTTP_200_OK
@@ -50,6 +51,7 @@ class TestSharedBookAPI:
             assert response.data[0]["official_book"]["title"] == "Shared Book Title"
 
     def test_get_shared_book_detail(self):
+        self.client.force_authenticate(user=self.user)
         url = reverse("books:shared-detail", kwargs={"pk": self.shared_book.pk})
         response = self.client.get(url)
         assert response.status_code == status.HTTP_200_OK
@@ -124,3 +126,111 @@ class TestSharedBookAPI:
         assert response.status_code == status.HTTP_200_OK
         self.shared_book.refresh_from_db()
         assert self.shared_book.condition_description == "Slightly worn"
+
+
+PRIVATE_FIELDS = {
+    "owner",
+    "owner_nickname",
+    "keeper",
+    "keeper_nickname",
+    "book_set",
+    "condition_description",
+}
+
+
+def _results(response):
+    return response.data["results"] if "results" in response.data else response.data
+
+
+@pytest.mark.django_db
+class TestSharedBookAnonymousAPI:
+    """#10：未登入只看得到可移轉（T）的書，且不含持有者身分與 condition_description。"""
+
+    def setup_method(self):
+        self.client = APIClient()
+        self.owner = User.objects.create_user(
+            username="anonowner", password="password123", email="anonowner@example.com"
+        )
+        mark_email_verified(self.owner)
+        self.off_book = OfficialBook.objects.create(
+            isbn="9990001112223", title="Anon Visible Title", author="Anon Author"
+        )
+        self.books = {
+            code: SharedBook.objects.create(
+                official_book=self.off_book,
+                owner=self.owner,
+                keeper=self.owner,
+                status=code,
+                condition_description=f"取書地點：宿舍 A 棟／{code}",
+            )
+            for code in (
+                SharedBook.Status.TRANSFERABLE,
+                SharedBook.Status.SUSPENDED,
+                SharedBook.Status.RESERVED,
+                SharedBook.Status.OCCUPIED,
+                SharedBook.Status.EXCEPTION,
+            )
+        }
+        self.list_url = reverse("books:shared-list")
+
+    def _detail_url(self, code):
+        return reverse("books:shared-detail", kwargs={"pk": self.books[code].pk})
+
+    def test_anonymous_list_only_transferable(self):
+        response = self.client.get(self.list_url)
+        assert response.status_code == status.HTTP_200_OK
+        ids = {item["id"] for item in _results(response)}
+        assert ids == {str(self.books[SharedBook.Status.TRANSFERABLE].pk)}
+
+    def test_anonymous_list_hides_private_fields(self):
+        response = self.client.get(self.list_url)
+        for item in _results(response):
+            assert PRIVATE_FIELDS.isdisjoint(item.keys())
+            assert item["official_book"]["title"] == "Anon Visible Title"
+
+    def test_anonymous_detail_transferable_hides_private_fields(self):
+        response = self.client.get(self._detail_url(SharedBook.Status.TRANSFERABLE))
+        assert response.status_code == status.HTTP_200_OK
+        assert PRIVATE_FIELDS.isdisjoint(response.data.keys())
+        assert "宿舍" not in str(response.data)
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            SharedBook.Status.SUSPENDED,
+            SharedBook.Status.RESERVED,
+            SharedBook.Status.OCCUPIED,
+            SharedBook.Status.EXCEPTION,
+        ],
+    )
+    def test_anonymous_detail_non_transferable_404(self, code):
+        response = self.client.get(self._detail_url(code))
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+
+    def test_anonymous_search_ignores_condition_description(self):
+        response = self.client.get(self.list_url, {"search": "宿舍"})
+        assert response.status_code == status.HTTP_200_OK
+        assert _results(response) == []
+
+    def test_anonymous_search_by_title_still_works(self):
+        response = self.client.get(self.list_url, {"search": "Anon Visible"})
+        assert len(_results(response)) == 1
+
+    def test_anonymous_cannot_write(self):
+        response = self.client.patch(
+            self._detail_url(SharedBook.Status.TRANSFERABLE),
+            {"condition_description": "x"},
+        )
+        assert response.status_code == status.HTTP_401_UNAUTHORIZED
+
+    def test_authenticated_keeps_full_view(self):
+        viewer = User.objects.create_user(
+            username="viewer", password="password123", email="viewer@example.com"
+        )
+        self.client.force_authenticate(user=viewer)
+        response = self.client.get(self.list_url)
+        items = _results(response)
+        assert len(items) == len(self.books)
+        assert "owner" in items[0] and "condition_description" in items[0]
+        response = self.client.get(self.list_url, {"search": "宿舍"})
+        assert len(_results(response)) == len(self.books)
