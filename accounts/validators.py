@@ -35,6 +35,32 @@ def validate_age_18_or_older(value: date) -> None:
         )
 
 
+BIRTH_DATE_LOCKED_MESSAGE = "出生日期填寫後不能修改，如需更正請聯絡管理員。"
+
+
+def validate_birth_date_change(current, value) -> None:
+    """
+    BR-11：出生日期必須年滿 18 歲，而且填過就不能再改或清空。
+
+    網頁表單（ProfileForm、CompleteProfileForm）和 API（/api/me/）共用這條規則，
+    任何一個入口沒擋，年齡門檻就能被繞過。真的填錯由管理員在後台更正。
+
+    Args:
+        current: 目前資料庫裡的出生日期（沒填為 None）
+        value: 這次送來的出生日期
+
+    Raises:
+        ValidationError: 已填過卻要改或清空；第一次填寫但沒填或未滿 18 歲
+    """
+    if current is not None:
+        if value != current:
+            raise ValidationError(BIRTH_DATE_LOCKED_MESSAGE, code="birth_date_locked")
+        return
+    if value is None:
+        raise ValidationError("請填寫出生日期。", code="required")
+    validate_age_18_or_older(value)
+
+
 def calculate_age(birth_date: date) -> int:
     """
     計算年齡。

@@ -10,7 +10,7 @@ from crispy_forms.helper import FormHelper
 from crispy_forms.layout import Layout, Field, Submit, HTML
 
 from .models import Appeal, UserProfile
-from .validators import validate_age_18_or_older
+from .validators import validate_age_18_or_older, validate_birth_date_change
 
 User = get_user_model()
 
@@ -308,6 +308,7 @@ class CompleteProfileForm(forms.ModelForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._stored_birth_date = self.instance.birth_date if self.instance else None
         self.helper = FormHelper()
         self.helper.form_tag = False
         self.helper.layout = Layout(
@@ -321,10 +322,9 @@ class CompleteProfileForm(forms.ModelForm):
         )
 
     def clean_birth_date(self):
-        """驗證年齡是否滿 18 歲"""
+        """BR-11：填過就不能改或清空，第一次填寫需年滿 18 歲（與 API 同一條規則）"""
         birth_date = self.cleaned_data.get("birth_date")
-        if birth_date:
-            validate_age_18_or_older(birth_date)
+        validate_birth_date_change(self._stored_birth_date, birth_date)
         return birth_date
 
 
@@ -354,6 +354,13 @@ class ProfileForm(forms.ModelForm):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._stored_birth_date = self.instance.birth_date if self.instance else None
+        if self._stored_birth_date is not None and "birth_date" in self.fields:
+            # 填過就鎖住（BR-11）：停用的欄位會忽略送來的值，只用資料庫的值
+            self.fields["birth_date"].disabled = True
+            self.fields["birth_date"].help_text = (
+                "出生日期填寫後不能修改，如需更正請聯絡管理員。"
+            )
         # 設定日期上限，防止選擇未成年日期（HTML5 驗證輔助）
         if "birth_date" in self.fields:
             from datetime import date
@@ -384,10 +391,9 @@ class ProfileForm(forms.ModelForm):
         )
 
     def clean_birth_date(self):
-        """驗證年齡是否滿 18 歲"""
+        """BR-11：填過就不能改或清空，第一次填寫需年滿 18 歲（與 API 同一條規則）"""
         birth_date = self.cleaned_data.get("birth_date")
-        if birth_date:
-            validate_age_18_or_older(birth_date)
+        validate_birth_date_change(self._stored_birth_date, birth_date)
         return birth_date
 
     def clean_available_schedule(self):

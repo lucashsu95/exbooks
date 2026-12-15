@@ -21,6 +21,7 @@ from accounts.models import Appeal
 from accounts.services import appeal_service, export_service
 from books.models import SharedBook
 from deals.models import Deal, Rating
+from core.middleware.age_gate import UNDERAGE_MESSAGE
 from .forms import AppealForm, CompleteProfileForm, ProfileForm
 from .models import UserProfile
 from .services import user_stats_service
@@ -218,6 +219,15 @@ def complete_profile(request):
     try:
         profile = request.user.profile
         if profile.birth_date:
+            if not profile.is_adult:
+                # 舊資料裡未滿 18 歲的生日：年齡門檻會把他導到這裡，
+                # 不能再導回書籍列表（會無限導向），也不能讓他改生日（BR-11）
+                return render(
+                    request,
+                    "accounts/underage.html",
+                    {"message": UNDERAGE_MESSAGE},
+                    status=403,
+                )
             messages.info(request, "您的個人資料已完整。")
             return redirect("books:list")
     except UserProfile.DoesNotExist:

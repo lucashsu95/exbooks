@@ -14,6 +14,10 @@ logger = logging.getLogger(__name__)
 GOOGLE_BOOKS_API_URL = "https://www.googleapis.com/books/v1/volumes"
 ISBN_CACHE_PREFIX = "isbn"
 CACHE_TIMEOUT = 24 * 60 * 60  # 24 hours in seconds
+# 查詢失敗（逾時、限流、網路錯誤）只短暫快取，避免每次發布都同步等 Google
+ERROR_CACHE_TIMEOUT = 5 * 60
+# cache.get 拿到 None 分不出「沒快取」和「快取了查無資料」，查無資料改存這個值
+NOT_FOUND_SENTINEL = "__isbn_not_found__"
 
 
 def get_isbn_cache_key(isbn: str) -> str:
@@ -99,24 +103,42 @@ def isbn_lookup_variants(isbn13: str) -> list[str]:
     return variants
 
 
+def _identifiers_match(isbn: str, identifiers) -> bool:
+    """Google 回傳的 industryIdentifiers 裡有沒有這本書的 ISBN（10、13 碼都算）。"""
+    target = canonical_isbn(isbn)
+    if target is None:
+        return False
+    for item in identifiers or []:
+        value = item.get("identifier") if isinstance(item, dict) else None
+        if value and canonical_isbn(value) == target:
+            return True
+    return False
+
+
 def verified_catalog_data(isbn: str) -> Optional[Dict[str, str]]:
     """
     從外部書目（Google Books，有快取）查到的書名、作者、出版社。
 
-    只回傳外部來源真的有書名的結果；本地資料庫的結果、查詢失敗或查無資料
-    都回傳 None（本地資料可能正是要被查證的那一筆）。
+    只有在下面三個條件都成立時才回傳，其他情況都回傳 None
+    （本地資料庫的結果不算，本地資料可能正是要被查證的那一筆）：
+    - 外部回傳的書確實是這個 ISBN（Google 用 isbn: 查詢也可能回別本書）
+    - 書名、作者、出版社三欄都有值（缺欄位時會留下使用者自填的內容，
+      不能把那筆標成已查證）
+    - 不是查詢失敗或查無資料
     """
     result = lookup_by_isbn(isbn, include_database=False)
     if not result or result.get("error") or result.get("source") == "database":
         return None
-    title = (result.get("title") or "").strip()
-    if not title:
+    if not result.get("isbn_matched"):
         return None
-    return {
-        "title": title[:200],
+    data = {
+        "title": (result.get("title") or "").strip()[:200],
         "author": (result.get("author") or "").strip()[:200],
         "publisher": (result.get("publisher") or "").strip()[:100],
     }
+    if not all(data.values()):
+        return None
+    return data
 
 
 def _get_first_official_book(candidates: list[str]) -> OfficialBook:
@@ -165,6 +187,13 @@ def _lookup_in_database(isbn: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _cache_error(cache_key: str, error: str) -> Dict[str, str]:
+    """查詢失敗也短暫快取，避免外部服務出問題時每次發布都同步等逾時。"""
+    result = {"error": error}
+    cache.set(cache_key, result, ERROR_CACHE_TIMEOUT)
+    return result
+
+
 def lookup_by_isbn(
     isbn: str, include_database: bool = True
 ) -> Optional[Dict[str, Any]]:
@@ -199,6 +228,9 @@ def lookup_by_isbn(
     # 2. 檢查快取（避免重複 API 呼叫）
     cache_key = get_isbn_cache_key(normalized_isbn)
     cached_result = cache.get(cache_key)
+    if cached_result == NOT_FOUND_SENTINEL:
+        logger.info("Book not found (cached)", extra={"isbn": normalized_isbn})
+        return None
     if cached_result is not None:
         logger.info("Book found in cache", extra={"isbn": normalized_isbn})
         return cached_result
@@ -223,7 +255,7 @@ def lookup_by_isbn(
                 "No book found from Google Books API",
                 extra={"isbn": normalized_isbn},
             )
-            cache.set(cache_key, None, CACHE_TIMEOUT)
+            cache.set(cache_key, NOT_FOUND_SENTINEL, CACHE_TIMEOUT)
             return None
 
         # 提取第一筆結果的書籍資訊
@@ -237,6 +269,10 @@ def lookup_by_isbn(
             "cover_url": book_info.get("imageLinks", {}).get("thumbnail", ""),
             "isbn": normalized_isbn,
             "source": "google_api",  # 標記資料來源
+            # 回傳的書是不是真的這個 ISBN；查證書目時只採用相符的結果
+            "isbn_matched": _identifiers_match(
+                normalized_isbn, book_info.get("industryIdentifiers")
+            ),
         }
 
         # 快取結果
@@ -248,28 +284,28 @@ def lookup_by_isbn(
             "Google Books API timeout",
             extra={"isbn": normalized_isbn},
         )
-        return {"error": "timeout"}
+        return _cache_error(cache_key, "timeout")
     except httpx.HTTPStatusError as e:
         if e.response.status_code == 429:
             logger.warning(
                 "Rate limited by Google Books API",
                 extra={"isbn": normalized_isbn},
             )
-            return {"error": "rate_limit"}
+            return _cache_error(cache_key, "rate_limit")
         logger.error(
             "HTTP error from Google Books API",
             extra={"isbn": normalized_isbn, "status_code": e.response.status_code},
         )
-        return {"error": "http_error"}
+        return _cache_error(cache_key, "http_error")
     except httpx.RequestError:
         logger.warning(
             "Network error querying Google Books API",
             extra={"isbn": normalized_isbn},
         )
-        return {"error": "network_error"}
+        return _cache_error(cache_key, "network_error")
     except Exception:
         logger.exception(
             "Unexpected error querying Google Books API",
             extra={"isbn": normalized_isbn},
         )
-        return {"error": "unknown"}
+        return _cache_error(cache_key, "unknown")

@@ -89,25 +89,26 @@ class TestProfileView(TestCase):
         self.assertEqual(response.status_code, 302)
         self.assertRedirects(response, reverse("accounts:profile"))
 
-    def test_invalid_form_returns_errors(self):
-        """無效的表單會顯示錯誤訊息"""
+    def test_birth_date_cannot_be_changed_on_web(self):
+        """出生日期填過就鎖住，網頁送來的新值會被忽略（BR-11，與 API 同規則）"""
         self.client.force_login(self.user)
+        original = self.profile.birth_date
+        assert original is not None
 
-        # 提交無效的出生日期（未成年）
         response = self.client.post(
             self.url,
             {
                 "nickname": self.profile.nickname,
-                "birth_date": "2020-01-01",  # 未成年
+                "birth_date": "2020-01-01",  # 改成未成年
                 "default_transferability": self.profile.default_transferability,
                 "default_location": self.profile.default_location,
                 "available_schedule": "[]",
             },
         )
 
-        self.assertEqual(response.status_code, 200)  # 不重導向
-        # Django forms 會在畫面顯示錯誤，測試回應內容包含表單錯誤
-        self.assertContains(response, "年齡")
+        self.assertEqual(response.status_code, 302)
+        self.profile.refresh_from_db()
+        self.assertEqual(self.profile.birth_date, original)
 
     def test_post_updates_transferability(self):
         """POST 請求可以更新書籍轉交意願"""

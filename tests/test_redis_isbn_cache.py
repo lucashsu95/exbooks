@@ -91,6 +91,8 @@ def test_isbn_cache_miss_then_set(mock_cache, mock_official_book, mock_httpx_get
         "cover_url": "http://example.com/api_cover.jpg",
         "isbn": isbn,
         "source": "google_api",
+        # 回應沒有 industryIdentifiers，無法確認是同一本書
+        "isbn_matched": False,
     }
     assert result == expected_result
 
