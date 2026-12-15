@@ -23,6 +23,8 @@ python manage.py seed
 | `--amount` | 生成資料的數量級別 (`small`, `medium`, `large`) | `small` |
 | `--clear` | 執行前是否清空現有資料（不包含 Superuser） | `True` |
 | `--no-clear` | 執行前不清空資料 | - |
+| `--force` | `DEBUG=False` 時仍執行（示範帳號改用隨機密碼，假用戶無法登入） | - |
+| `--noinput` | 搭配 `--force` 時不再要求輸入 `yes` 確認 | - |
 
 ### 數量級別對照表
 
@@ -37,10 +39,11 @@ python manage.py seed
 生成的用戶帳號具有以下特徵：
 
 - **使用者名稱**：`user0`, `user1`, `user2` ... 依此類推。
-- **密碼**：統一為 `testpass123`。
+- **密碼**：本地開發（`DEBUG=True`）統一為 `testpass123`；`DEBUG=False` 加 `--force` 時設為無法登入。
 - **權限**：均為一般會員（`is_superuser=False`）。
 
 > **注意**：指令執行時會保留所有 `is_superuser=True` 的管理員帳號，不會被 `--clear` 刪除。
+> 示範帳號（`admin`、`reader`）若已存在且 email、權限或密碼與示範定義不同，seed 會在清資料前中止，不會覆寫。
 
 ## 媒體檔案處理
 

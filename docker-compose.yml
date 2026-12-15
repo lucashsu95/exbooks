@@ -34,7 +34,7 @@ services:
     environment:
       DJANGO_SETTINGS_MODULE: exbook.prod_settings
       HOME: /app
-      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      REDIS_URL: ${REDIS_URL:-redis://:${REDIS_PASSWORD:?請在 .env 設定 REDIS_PASSWORD}@redis:6379/0}
     volumes:
       - static_data:/app/staticfiles
       - media_data:/app/media
@@ -55,7 +55,7 @@ services:
     env_file: .env
     environment:
       DJANGO_SETTINGS_MODULE: exbook.prod_settings
-      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      REDIS_URL: ${REDIS_URL:-redis://:${REDIS_PASSWORD:?請在 .env 設定 REDIS_PASSWORD}@redis:6379/0}
     volumes:
       - media_data:/app/media
 
@@ -74,7 +74,7 @@ services:
     env_file: .env
     environment:
       DJANGO_SETTINGS_MODULE: exbook.prod_settings
-      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      REDIS_URL: ${REDIS_URL:-redis://:${REDIS_PASSWORD:?請在 .env 設定 REDIS_PASSWORD}@redis:6379/0}
 
   nginx:
     image: nginx:1-alpine
@@ -95,14 +95,24 @@ services:
     container_name: exbook_redis
     mem_limit: 256m
     cpus: "0.50"
-    ports:
-      - "127.0.0.1:6379:6379"  # 僅本機可達，供 host 端的 Django/Celery 開發環境使用
-    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    # 不發布到 host：只有 compose 內部網路的服務連得到（#18）
+    # 本機開發不需要 Redis（CELERY_TASK_ALWAYS_EAGER + LocMemCache）
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?請在 .env 設定 REDIS_PASSWORD}
+      # redis-cli 讀這個變數做認證，healthcheck 不用把密碼寫在指令上
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?請在 .env 設定 REDIS_PASSWORD}
+    # 密碼從環境變數帶入，不寫死在 compose 檔
+    command:
+      - sh
+      - -c
+      - >-
+        exec redis-server --appendonly yes --maxmemory 256mb
+        --maxmemory-policy allkeys-lru --requirepass "$$REDIS_PASSWORD"
     restart: unless-stopped
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -122,7 +132,8 @@ services:
     volumes:
       - backup_data:/backup
       - ./scripts/backup_mysql.sh:/backup.sh:ro
-    entrypoint: ["/bin/sh", "/backup.sh"]
+      - ./scripts/backup_common.sh:/backup_common.sh:ro
+    entrypoint: ["/bin/bash", "/backup.sh"]
 
   media_backup:
     image: minio/mc
@@ -163,19 +174,19 @@ services:
       retries: 5
 
   redis_backup:
-    image: redis:7-alpine
+    # 用 mariadb 映像是因為它內建 gpg（redis 映像沒有加密工具）；
+    # 備份方式是把 redis_data 的 AOF/RDB 檔打包加密，不需要連線 Redis
+    image: mariadb:10.11
     profiles: ["backup"]
     mem_limit: 256m
     cpus: "0.50"
-    depends_on:
-      redis:
-        condition: service_healthy
     env_file: .env
     volumes:
-      - redis_data:/data
+      - redis_data:/data:ro
       - backup_data:/backup
       - ./scripts/backup_redis.sh:/backup.sh:ro
-    entrypoint: ["/bin/sh", "/backup.sh"]
+      - ./scripts/backup_common.sh:/backup_common.sh:ro
+    entrypoint: ["/bin/bash", "/backup.sh"]
 
   mailpit:
     image: axllent/mailpit:latest

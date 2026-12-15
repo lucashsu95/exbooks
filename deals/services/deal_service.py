@@ -27,8 +27,12 @@ from books.services.book_service import (
     validate_book_set_completeness,
 )
 from books.services.photo_service import (
+    check_photo_quota,
+)
+from books.services.photo_service import (
     validate_and_process as process_book_photo,
 )
+from core.constants import MAX_PHOTOS_PER_DEAL
 from deals.models import Deal, DealMessage, ExchangeEvent
 from deals.services.exchange_event_service import record_exchange_event
 from deals.services.notification_service import (
@@ -487,8 +491,12 @@ def upload_deal_photos(deal, uploader, photos, caption=""):
     if deal.status != Deal.Status.MEETED:
         raise ValidationError("此交易狀態無法上傳照片。")
 
+    photos = check_photo_quota(0, photos, MAX_PHOTOS_PER_DEAL)
     created = []
     with transaction.atomic():
+        # 鎖住交易再數，平行上傳不會一起超過上限
+        Deal.objects.select_for_update().only("pk").get(pk=deal.pk)
+        check_photo_quota(deal.photos.count(), photos, MAX_PHOTOS_PER_DEAL)
         for photo_file in photos:
             processed = process_book_photo(photo_file)
             created.append(

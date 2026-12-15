@@ -107,8 +107,11 @@ python manage.py seed
 | `admin@example.com` | `admin12345` | 管理員（superuser，可進 `/admin/`） |
 | `reader@example.com` | `reader12345` | 一般會員 |
 
-> ⚠️ 示範帳號僅供本地開發使用，部署前請刪除或改用 `createsuperuser` 建立正式帳號。
-> 重新執行 `seed` 會清除既有假資料（保留 superuser）後重新產生，帳號密碼不變。
+> ⚠️ 固定密碼只在 `DEBUG=True`（本地開發）時使用。`DEBUG=False` 時 seed 預設拒絕執行；
+> 加 `--force` 會再要求輸入 `yes` 確認（`--noinput` 可略過），示範帳號改用隨機密碼（只印一次），
+> 假用戶設為無法登入。部署請用 `createsuperuser` 建立正式帳號。
+> 重新執行 `seed` 會清除既有假資料（保留 superuser）後重新產生。同名帳號已存在且 email、權限
+> 或密碼跟示範帳號不同時，seed 會中止，不會覆寫。
 
 ### 5. 啟動開發伺服器
 
@@ -148,6 +151,8 @@ cp .env.example .env
 ```
 DB_PASSWORD=你的資料庫密碼
 SECRET_KEY=一段隨機長字串（必填）
+REDIS_PASSWORD=Redis 密碼（必填，用 openssl rand -hex 32 產生）
+BACKUP_PASSPHRASE=備份加密密語（要跑備份才需要，另外保存一份在主機以外的地方）
 DEBUG=False
 SECURE_SSL_REDIRECT=True
 ALLOWED_HOSTS=localhost,127.0.0.1
@@ -172,7 +177,7 @@ docker compose up -d --build
 | `celery_worker` | Celery worker（排程與延遲任務） | — |
 | `celery_beat` | Celery beat（排程觸發） | — |
 | `nginx` | 反向代理 + 靜態檔案 | **80** |
-| `redis` | Celery broker / 快取（AOF 持久化） | — (內部 6379) |
+| `redis` | Celery broker / 快取（AOF 持久化，需密碼） | — (只在內部網路，不發布到主機) |
 | `minio` | 物件儲存（備份落地） | 9002 (S3 API)、9003 (console)，僅 127.0.0.1 |
 | `mailpit` | 本地 SMTP 捕獲（免真寄信） | 8025 (web UI)，僅 127.0.0.1 |
 
