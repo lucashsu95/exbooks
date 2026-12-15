@@ -174,17 +174,35 @@ class TestFSMTransitions:
         book.refresh_from_db()
         assert book.status == "V"  # RESERVED
 
-    def test_cancel_request_restores_book_status(self):
-        """測試 cancel_request 恢復書籍狀態 (BR-14)。"""
-        book = SharedBookFactory(status="R")
+    def test_cancel_request_does_not_touch_book_for_non_exception(self):
+        """BR-14：非 EX 申請建立時不改書籍狀態，取消也不改（不寫回舊狀態）。"""
+        book = SharedBookFactory(status="S")
         deal = DealFactory(
-            shared_book=book, status=Deal.Status.REQUESTED, previous_book_status="T"
+            shared_book=book,
+            deal_type="LN",
+            status=Deal.Status.REQUESTED,
+            previous_book_status="T",
         )
 
         deal.cancel_request()
 
         book.refresh_from_db()
-        assert book.status == "T"
+        assert book.status == "S"
+
+    def test_cancel_request_withdraws_exception(self):
+        """BR-14：EX 申請取消時，書仍是例外狀況才還原成申請前狀態。"""
+        book = SharedBookFactory(status="E")
+        deal = DealFactory(
+            shared_book=book,
+            deal_type="EX",
+            status=Deal.Status.REQUESTED,
+            previous_book_status="O",
+        )
+
+        deal.cancel_request()
+
+        book.refresh_from_db()
+        assert book.status == "O"
 
 
 class TestCanInitiatePredicates:

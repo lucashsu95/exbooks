@@ -71,6 +71,20 @@ MEET_STATUS_MAP = {
 }
 
 
+# --- 接受申請時書籍必須處於的狀態 ---
+ACCEPT_REQUIRED_BOOK_STATUS = {
+    Deal.DealType.LOAN: (SharedBook.Status.TRANSFERABLE,),
+    Deal.DealType.TRANSFER: (SharedBook.Status.TRANSFERABLE,),
+    Deal.DealType.REGRESS: (SharedBook.Status.TRANSFERABLE,),
+    Deal.DealType.RESTORE: (SharedBook.Status.RESTORABLE,),
+    # EX：經 create_exception 建立時書已是 E；直接建立時仍是 T/O/R
+    Deal.DealType.EXCEPT: (
+        SharedBook.Status.EXCEPTION,
+        *SharedBook.EXCEPTION_RESTORABLE,
+    ),
+}
+
+
 # ============================================================================
 # 內部輔助函式
 # ============================================================================
@@ -477,10 +491,20 @@ def accept_deal(deal):
     logger.info("accept_deal", extra={"deal_id": deal.id})
     # 行鎖：確保接受流程原子性，防止併發接受 (Phase 1-4)
     deal = Deal.objects.select_for_update().get(id=deal.id)
-    SharedBook.objects.select_for_update().get(id=deal.shared_book_id)
+    deal.shared_book = SharedBook.objects.select_for_update().get(
+        id=deal.shared_book_id
+    )
 
     if not can_proceed(deal.accept):
         raise ValidationError("只有「已請求」狀態的交易可以接受")
+
+    # 書籍狀態可能在申請後改變（下架、被強制歸還等），先擋下來，
+    # 不讓 accept 內的 FSM 轉換直接崩潰
+    allowed = ACCEPT_REQUIRED_BOOK_STATUS[deal.deal_type]
+    if deal.shared_book.status not in allowed:
+        raise ValidationError(
+            f"書籍目前狀態為「{deal.shared_book.get_status_display()}」，無法接受此交易"
+        )
 
     deal.accept()
     deal.save()
@@ -544,20 +568,28 @@ def decline_deal(deal):
     return deal
 
 
+@transaction.atomic
 def cancel_deal(deal):
     """
     申請者取消交易申請。
 
     使用 FSM 狀態轉換：REQUESTED → CANCELLED
 
-    副作用（由 Signal 處理）：
-    - BR-14: 取消後書籍狀態恢復為取消前的狀態
-    - 發送取消通知
+    副作用：
+    - BR-14: 只有 EX 會還原書籍狀態（見 Deal.cancel_request）
+    - 發送取消通知（由 Signal 處理）
+
+    鎖序與 accept_deal 相同（先交易後書籍），鎖住後重讀，
+    避免用過期的交易或書籍狀態覆寫同時發生的轉換。
 
     Raises:
         ValidationError: 如果狀態轉換不允許
     """
     logger.info("cancel_deal", extra={"deal_id": deal.id})
+    deal = Deal.objects.select_for_update().get(id=deal.id)
+    deal.shared_book = SharedBook.objects.select_for_update().get(
+        id=deal.shared_book_id
+    )
     if not can_proceed(deal.cancel_request):
         raise ValidationError("只有「已請求」狀態的交易可以取消")
 
@@ -705,6 +737,47 @@ def process_book_due(deal):
     notify_book_overdue(deal)
 
 
+def _return_book_on_confirm(deal, shared_book):
+    """
+    確認歸還時依書籍目前狀態處理（shared_book 須已上鎖）。
+
+    - 借閱中 O → 可移轉 T，持有人回到 owner（一般歸還）
+    - 應返還 R → 可移轉 T，持有人回到 owner（逾期排程跑過後的歸還）
+    - RS 面交後書已在 owner 手上（暫不開放 S）→ 重新上架 T
+    - RG 面交後書已在 owner 手上（暫不開放 S）→ 維持 S（owner 收回不再流通）
+    - TF 到期排程已把書轉回可移轉 T → 書不動，只結案
+    """
+    status = shared_book.status
+    if status in (SharedBook.Status.OCCUPIED, SharedBook.Status.RESTORABLE):
+        # 書必須還在這筆交易的借閱者手上；否則是別筆交易借出的，不能動
+        if shared_book.keeper_id != deal.applicant_id:
+            raise ValidationError("書籍目前不在這筆交易的借閱者手上，無法確認歸還")
+        shared_book.mark_as_returned()
+        shared_book.keeper = shared_book.owner
+        shared_book.save(update_fields=["status", "keeper", "updated_at"])
+    elif (
+        deal.deal_type == Deal.DealType.RESTORE
+        and status == SharedBook.Status.SUSPENDED
+    ):
+        shared_book.list_for_transfer()
+        shared_book.listed_at = timezone.now()
+        shared_book.save(update_fields=["status", "listed_at", "updated_at"])
+    elif (
+        deal.deal_type == Deal.DealType.REGRESS
+        and status == SharedBook.Status.SUSPENDED
+    ):
+        pass
+    elif (
+        deal.deal_type == Deal.DealType.TRANSFER
+        and status == SharedBook.Status.TRANSFERABLE
+    ):
+        pass
+    else:
+        raise ValidationError(
+            f"書籍目前狀態為「{shared_book.get_status_display()}」，無法確認歸還"
+        )
+
+
 @transaction.atomic
 def confirm_return(deal, confirmed_by, force=False):
     """
@@ -800,9 +873,7 @@ def confirm_return(deal, confirmed_by, force=False):
             )
             deal.refresh_from_db(fields=["applicant_rated", "responder_rated"])
 
-    shared_book.mark_as_returned()
-    shared_book.keeper = shared_book.owner
-    shared_book.save(update_fields=["status", "keeper", "updated_at"])
+    _return_book_on_confirm(deal, shared_book)
 
     record_exchange_event(
         shared_book=shared_book,
