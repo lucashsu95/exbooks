@@ -138,7 +138,7 @@
                                          alt="{% trans '書況照片' %}"
                                          class="w-full h-full object-cover hover:scale-[1.02] transition-all duration-300" />
                                 </a>
-                                {% if request.user == photo.uploader or request.user == book.owner %}
+                                {% if not photo.deal_id and request.user == photo.uploader or not photo.deal_id and request.user == book.owner %}
                                     <button hx-post="{% url 'books:photo_delete' photo.pk %}"
                                             hx-target="#photo-{{ photo.pk }}"
                                             hx-swap="outerHTML"

@@ -23,6 +23,7 @@ from django.core.exceptions import ValidationError
 from django.db.models.query import QuerySet
 from django.utils import timezone
 
+from accounts.models import UserProfile
 from books.models import SharedBook
 from books.services.book_service import list_book
 from deals.models import Deal, ExchangeEvent, Notification
@@ -42,6 +43,14 @@ from deals.services.overdue_service import batch_process_due_books
 from deals.services.rating_service import create_rating
 from tests.factories import SharedBookFactory, UserFactory
 from tests.helpers import meet
+
+
+def _legacy_ex_deal(applicant, book):
+    """
+    模擬修正前從一般申請入口直接建立的 EX 交易（書沒轉例外狀況）。
+    現在 create_deal 已不收 EX（#24），只能用內部實作建出這種舊資料。
+    """
+    return deal_service._create_deal(applicant, book, Deal.DealType.EXCEPT)
 
 
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -140,7 +149,7 @@ class TestExceptionDeclineRestoresBook:
         拒絕 B 時 A 還在進行中，書維持例外；再拒絕 A，書才回到借閱中。
         """
         _, book, owner, reader = _borrowed()
-        ex_a = create_deal(reader, book, Deal.DealType.EXCEPT)
+        ex_a = _legacy_ex_deal(reader, book)
         ex_b = create_exception(_book(book.pk), reader)
 
         decline_deal(_deal(ex_b.pk))
@@ -166,7 +175,7 @@ class TestExceptionAutoCancel:
         之後 A 面交、處置都能完成。
         """
         _, book, owner, reader = _borrowed()
-        ex_a = create_deal(reader, book, Deal.DealType.EXCEPT)
+        ex_a = _legacy_ex_deal(reader, book)
         ex_b = create_exception(_book(book.pk), reader)
 
         accept_deal(_deal(ex_a.pk))
@@ -328,7 +337,7 @@ def _lock_order(call):
 
 
 class TestLockOrder:
-    """每個交易 service 都先鎖交易、再鎖書籍。"""
+    """每個交易 service 都先鎖交易、再鎖書籍（借閱類的接受會先鎖申請者 profile）。"""
 
     def _assert_deal_then_book(self, locked):
         assert locked[:2] == [Deal, SharedBook]
@@ -338,7 +347,9 @@ class TestLockOrder:
         d1 = create_deal(UserFactory(), book, Deal.DealType.LOAN)
         d2 = create_deal(UserFactory(), book, Deal.DealType.LOAN)
         self._assert_deal_then_book(_lock_order(lambda: decline_deal(_deal(d1.pk))))
-        self._assert_deal_then_book(_lock_order(lambda: accept_deal(_deal(d2.pk))))
+        # 借閱類的接受先鎖申請者 profile（#26 審查必修），之後才是交易 → 書籍
+        locked = _lock_order(lambda: accept_deal(_deal(d2.pk)))
+        assert locked[:3] == [UserProfile, Deal, SharedBook]
 
         book2, _ = _listed_book()
         d3 = create_deal(UserFactory(), book2, Deal.DealType.LOAN)
