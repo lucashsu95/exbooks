@@ -26,7 +26,7 @@ class TestBookTimelineService:
         """測試取得空書籍的時間線事件"""
         book = SharedBookFactory(listed_at=None)
 
-        events = BookTimelineService.get_timeline_events(book)
+        events = BookTimelineService.get_timeline_events(book, viewer=book.owner)
 
         # 沒有上架時間，沒有事件
         assert len(events) == 0
@@ -35,7 +35,7 @@ class TestBookTimelineService:
         """測試取得有上架事件的時間線"""
         book = SharedBookFactory(listed_at=timezone.now())
 
-        events = BookTimelineService.get_timeline_events(book)
+        events = BookTimelineService.get_timeline_events(book, viewer=book.owner)
 
         assert len(events) == 1
         assert events[0]["type"] == "listed"
@@ -61,7 +61,7 @@ class TestBookTimelineService:
             status=Deal.Status.REQUESTED,
         )
 
-        events = BookTimelineService.get_timeline_events(book)
+        events = BookTimelineService.get_timeline_events(book, viewer=book.owner)
 
         # 應該有上架事件 + 交易申請事件
         assert len(events) >= 2
@@ -86,7 +86,7 @@ class TestBookTimelineService:
             status=Deal.Status.DONE,
         )
 
-        events = BookTimelineService.get_timeline_events(book)
+        events = BookTimelineService.get_timeline_events(book, viewer=book.owner)
 
         # 應該有交易申請和交易完成事件
         deal_created_events = [e for e in events if e["type"] == "deal_created"]
@@ -117,7 +117,7 @@ class TestBookTimelineService:
             extra_days=7,
         )
 
-        events = BookTimelineService.get_timeline_events(book)
+        events = BookTimelineService.get_timeline_events(book, viewer=book.owner)
 
         extension_events = [e for e in events if e["type"] == "extension"]
         assert len(extension_events) == 1
@@ -136,7 +136,7 @@ class TestBookTimelineService:
             caption="書籍封面照片",
         )
 
-        events = BookTimelineService.get_timeline_events(book)
+        events = BookTimelineService.get_timeline_events(book, viewer=book.owner)
 
         photo_events = [e for e in events if e["type"] == "photo_upload"]
         assert len(photo_events) == 1
@@ -156,7 +156,7 @@ class TestBookTimelineService:
                 caption=f"照片 {i}",
             )
 
-        photos = BookTimelineService.get_book_photos(book)
+        photos = BookTimelineService.get_book_photos(book, viewer=book.owner)
 
         # 應該限制在 MAX_PHOTOS_PER_BOOK 張
         from core.constants import MAX_PHOTOS_PER_BOOK
@@ -220,7 +220,7 @@ class TestBookTimelineService:
             created_at=timezone.now() - timedelta(days=2),
         )
 
-        events = BookTimelineService.get_timeline_events(book)
+        events = BookTimelineService.get_timeline_events(book, viewer=book.owner)
 
         # 驗證排序：新的事件在前（交易比照片新）
         assert len(events) >= 3  # 上架 + 照片 + 交易

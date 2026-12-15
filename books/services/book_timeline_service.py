@@ -7,12 +7,13 @@
 import logging
 from typing import Dict, List, Any, Optional
 
-from django.db.models import QuerySet
+from django.db.models import Q, QuerySet
 from django.contrib.auth import get_user_model
 
 from accounts.services.display_name_service import display_name_for
 from books.models import SharedBook, BookPhoto
 from deals.models import Deal, LoanExtension, ExchangeEvent
+from deals.rules import deal_party_q
 from core.constants import MAX_PHOTOS_PER_BOOK
 
 User = get_user_model()
@@ -24,17 +25,37 @@ class BookTimelineService:
     """書籍時間線事件服務"""
 
     @staticmethod
-    def get_timeline_events(book: SharedBook) -> List[Dict[str, Any]]:
+    def visible_deal_ids(book: SharedBook, viewer) -> set:
         """
-        取得書籍的所有時間線事件
+        viewer 看得到的這本書的交易 id（#13）。
+
+        交易當事人（applicant／responder／書籍 owner，見 deals.rules.is_deal_party）
+        才看得到該筆交易的事件、延長與面交照片；其他人只看得到與交易無關的
+        上架事件與書況照片。未登入者一筆都看不到。
+        """
+        if viewer is None or not getattr(viewer, "is_authenticated", False):
+            return set()
+        return set(
+            Deal.objects.filter(shared_book=book)
+            .filter(deal_party_q(viewer))
+            .values_list("pk", flat=True)
+        )
+
+    @staticmethod
+    def get_timeline_events(book: SharedBook, *, viewer) -> List[Dict[str, Any]]:
+        """
+        取得 viewer 看得到的書籍時間線事件
 
         Args:
             book: SharedBook 實例
+            viewer: 正在看的使用者（可為 AnonymousUser 或 None）；
+                    只有交易當事人看得到該筆交易的事件
 
         Returns:
             按時間排序的時間線事件列表（新到舊）
         """
         timeline_events = []
+        deal_ids = BookTimelineService.visible_deal_ids(book, viewer)
 
         # 1. 書籍上架事件
         timeline_events.extend(BookTimelineService._get_listing_events(book))
@@ -42,15 +63,19 @@ class BookTimelineService:
         has_exchange_audit = ExchangeEvent.objects.filter(shared_book=book).exists()
 
         # 2. 持久化交換事件（有新紀錄後優先於向下相容推導）
-        timeline_events.extend(BookTimelineService._get_exchange_events(book))
+        timeline_events.extend(
+            BookTimelineService._get_exchange_events(book, deal_ids)
+        )
 
         # 3. 交易／延長（僅在尚無稽核事件時推導，以免重複）
         if not has_exchange_audit:
-            timeline_events.extend(BookTimelineService._get_deal_events(book))
-            timeline_events.extend(BookTimelineService._get_extension_events(book))
+            timeline_events.extend(BookTimelineService._get_deal_events(book, deal_ids))
+            timeline_events.extend(
+                BookTimelineService._get_extension_events(book, deal_ids)
+            )
 
         # 4. 書況照片上傳事件
-        timeline_events.extend(BookTimelineService._get_photo_events(book))
+        timeline_events.extend(BookTimelineService._get_photo_events(book, deal_ids))
 
         # 按時間排序（新到舊）
         timeline_events.sort(key=lambda x: x["time"], reverse=True)
@@ -65,9 +90,11 @@ class BookTimelineService:
         return timeline_events
 
     @staticmethod
-    def _get_exchange_events(book: SharedBook) -> List[Dict[str, Any]]:
-        qs = ExchangeEvent.objects.filter(shared_book=book).select_related(
-            "actor__profile", "deal"
+    def _get_exchange_events(book: SharedBook, deal_ids: set) -> List[Dict[str, Any]]:
+        qs = (
+            ExchangeEvent.objects.filter(shared_book=book)
+            .filter(Q(deal__isnull=True) | Q(deal__in=deal_ids))
+            .select_related("actor__profile", "deal")
         )
         if not qs.exists():
             return []
@@ -121,10 +148,10 @@ class BookTimelineService:
         ]
 
     @staticmethod
-    def _get_deal_events(book: SharedBook) -> List[Dict[str, Any]]:
-        """取得交易相關事件"""
+    def _get_deal_events(book: SharedBook, deal_ids: set) -> List[Dict[str, Any]]:
+        """取得交易相關事件（只含 viewer 是當事人的交易）"""
         deals = (
-            Deal.objects.filter(shared_book=book)
+            Deal.objects.filter(shared_book=book, pk__in=deal_ids)
             .select_related("applicant__profile", "responder__profile")
             .order_by("created_at")
         )
@@ -181,10 +208,10 @@ class BookTimelineService:
         return events
 
     @staticmethod
-    def _get_extension_events(book: SharedBook) -> List[Dict[str, Any]]:
-        """取得延長借閱事件"""
+    def _get_extension_events(book: SharedBook, deal_ids: set) -> List[Dict[str, Any]]:
+        """取得延長借閱事件（只含 viewer 是當事人的交易）"""
         extensions = (
-            LoanExtension.objects.filter(deal__shared_book=book)
+            LoanExtension.objects.filter(deal__shared_book=book, deal__in=deal_ids)
             .select_related("requested_by__profile", "approved_by__profile")
             .order_by("created_at")
         )
@@ -210,10 +237,11 @@ class BookTimelineService:
         return events
 
     @staticmethod
-    def _get_photo_events(book: SharedBook) -> List[Dict[str, Any]]:
-        """取得書況照片上傳事件"""
+    def _get_photo_events(book: SharedBook, deal_ids: set) -> List[Dict[str, Any]]:
+        """取得書況照片上傳事件（面交照片只給該交易當事人）"""
         book_photos = (
             BookPhoto.objects.filter(shared_book=book)
+            .filter(Q(deal__isnull=True) | Q(deal__in=deal_ids))
             .select_related("uploader__profile", "deal")
             .order_by("-created_at")
         )
@@ -237,17 +265,21 @@ class BookTimelineService:
         return events
 
     @staticmethod
-    def get_book_photos(book: SharedBook) -> QuerySet[BookPhoto]:
+    def get_book_photos(book: SharedBook, *, viewer) -> QuerySet[BookPhoto]:
         """
-        取得書籍的照片（限制數量）
+        取得 viewer 看得到的書籍照片（限制數量）
 
         Args:
             book: SharedBook 實例
+            viewer: 正在看的使用者；面交照片只給該交易當事人
 
         Returns:
             照片 QuerySet（已限制數量）
         """
-        return book.photos.all()[:MAX_PHOTOS_PER_BOOK]
+        deal_ids = BookTimelineService.visible_deal_ids(book, viewer)
+        return book.photos.filter(Q(deal__isnull=True) | Q(deal__in=deal_ids))[
+            :MAX_PHOTOS_PER_BOOK
+        ]
 
     @staticmethod
     def check_wishlist_status(user: Optional[User], official_book_id: int) -> bool:

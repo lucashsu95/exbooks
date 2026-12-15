@@ -131,8 +131,8 @@ def book_detail(request, pk):
         return render(request, "book_404.html", {"book_gone": True}, status=404)
 
     # 使用服務層處理時間線邏輯
-    timeline_events = BookTimelineService.get_timeline_events(book)
-    photos = BookTimelineService.get_book_photos(book)
+    timeline_events = BookTimelineService.get_timeline_events(book, viewer=request.user)
+    photos = BookTimelineService.get_book_photos(book, viewer=request.user)
     in_wishlist = BookTimelineService.check_wishlist_status(
         request.user, book.official_book.id
     )
@@ -812,11 +812,20 @@ def book_set_remove_book(request, pk, book_id):
 @login_required
 @require_POST
 def book_photo_delete(request, pk):
-    """刪除書況照片（HTMX）。僅上傳者或書籍擁有者可刪除。"""
+    """
+    刪除書況照片（HTMX）。僅上傳者或書籍擁有者可刪除。
+
+    面交照片（掛在交易上）是交易紀錄的一部分，發生爭議時要能拿出來，
+    任何人都不能從這裡刪（#12）。
+    """
     photo = get_object_or_404(BookPhoto.objects.select_related("shared_book"), pk=pk)
 
     if request.user != photo.uploader and request.user != photo.shared_book.owner:
         logger.warning("book_photo_delete forbidden", extra={"user_id": request.user.pk, "photo_pk": str(pk)})
+        return HttpResponse(status=403)
+
+    if photo.deal_id is not None:
+        logger.warning("book_photo_delete deal photo refused", extra={"user_id": request.user.pk, "photo_pk": str(pk)})
         return HttpResponse(status=403)
 
     photo.photo.delete(save=False)

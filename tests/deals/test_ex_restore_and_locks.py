@@ -44,6 +44,14 @@ from tests.factories import SharedBookFactory, UserFactory
 from tests.helpers import meet
 
 
+def _legacy_ex_deal(applicant, book):
+    """
+    模擬修正前從一般申請入口直接建立的 EX 交易（書沒轉例外狀況）。
+    現在 create_deal 已不收 EX（#24），只能用內部實作建出這種舊資料。
+    """
+    return deal_service._create_deal(applicant, book, Deal.DealType.EXCEPT)
+
+
 pytestmark = pytest.mark.django_db(transaction=True)
 
 
@@ -140,7 +148,7 @@ class TestExceptionDeclineRestoresBook:
         拒絕 B 時 A 還在進行中，書維持例外；再拒絕 A，書才回到借閱中。
         """
         _, book, owner, reader = _borrowed()
-        ex_a = create_deal(reader, book, Deal.DealType.EXCEPT)
+        ex_a = _legacy_ex_deal(reader, book)
         ex_b = create_exception(_book(book.pk), reader)
 
         decline_deal(_deal(ex_b.pk))
@@ -166,7 +174,7 @@ class TestExceptionAutoCancel:
         之後 A 面交、處置都能完成。
         """
         _, book, owner, reader = _borrowed()
-        ex_a = create_deal(reader, book, Deal.DealType.EXCEPT)
+        ex_a = _legacy_ex_deal(reader, book)
         ex_b = create_exception(_book(book.pk), reader)
 
         accept_deal(_deal(ex_a.pk))
