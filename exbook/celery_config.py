@@ -39,6 +39,10 @@ beat_schedule = {
         "task": "deals.process_pending_ratings",
         "schedule": crontab(hour=8, minute=30),
     },
+    "lift-expired-suspensions-daily": {
+        "task": "accounts.lift_expired_suspensions",
+        "schedule": crontab(hour=0, minute=10),
+    },
     "recalculate-trust-scores-weekly": {
         "task": "accounts.recalculate_trust_scores",
         "schedule": crontab(day_of_week="mon", hour=2, minute=0),

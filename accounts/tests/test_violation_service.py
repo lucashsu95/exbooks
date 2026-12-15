@@ -214,13 +214,14 @@ class TestViolationService:
             violation_type="expired_suspension",
             description="已期滿停權",
             created_by=admin_user,
-            suspension_days=1,
+            suspension_days=7,
         )
 
-        # 手動設定為已過期
+        # 把處分開立時間往前推，讓 7 天的停權已經期滿
+        Violation.objects.filter(pk=violation.pk).update(
+            created_at=timezone.now() - timedelta(days=8)
+        )
         profile = UserProfile.objects.get(user=user)
-        profile.suspension_end_date = timezone.now() - timedelta(days=1)
-        profile.save()
 
         # 執行檢查
         lifted_count = ViolationService.check_and_lift_expired_suspensions()

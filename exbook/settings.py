@@ -90,6 +90,7 @@ MIDDLEWARE = [
     "allauth.account.middleware.AccountMiddleware",
     # 年齡門檻（BR-11）：沒填出生日期只能用補填頁
     "core.middleware.age_gate.AgeGateMiddleware",
+    "core.middleware.suspension_gate.SuspensionGateMiddleware",
     # Request/response logging
     "core.middleware.request_logging.RequestLoggingMiddleware",
 ]

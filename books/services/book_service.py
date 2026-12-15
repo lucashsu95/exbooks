@@ -27,6 +27,7 @@ from django.db import transaction
 from django.utils import timezone
 from django_fsm import can_proceed
 
+from accounts.services.suspension_check import SUSPENDED_MESSAGE, is_suspended
 from books.models import BookPhoto, OfficialBook, SharedBook, WishListItem
 from books.services import cover_service
 from books.services.isbn_service import (
@@ -410,8 +411,10 @@ def publish_book(owner, data, photos=(), cover=None, cover_url=""):
         SharedBook: 已進入 TRANSFERABLE 狀態的新書
 
     Raises:
-        ValidationError: 照片驗證/處理失敗
+        ValidationError: 照片驗證/處理失敗；或發布者停權中（#16）
     """
+    if is_suspended(owner, fresh=True):
+        raise ValidationError(SUSPENDED_MESSAGE)
     # 照片張數先擋（#7），超過上限就不必再查外部書目、下載封面
     photos = check_photo_quota(0, photos, MAX_PHOTOS_PER_BOOK)
     isbn, existing = resolve_catalog_isbn(data["isbn"])

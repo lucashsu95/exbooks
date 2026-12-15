@@ -1,9 +1,11 @@
+from django import forms
 from django.contrib import admin, messages
 from django.contrib.auth.models import Group
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import format_html
 
+from .services import appeal_service
 from .models import Appeal, TrustLevelConfig, TrustScoreLedger, UserProfile, Violation
 
 
@@ -64,7 +66,7 @@ class CustomGroupAdmin(admin.ModelAdmin):
         # 需求：正向 Group (trust_lv*) 為唯讀
         if obj and obj.name.startswith("trust_lv"):
             return False
-        # 負向 Group (restricted, banned) 保持可手動操作
+        # 負向 Group：restricted（限制借閱）可手動操作；banned 已不再使用，停權改用違規處分（#16）
         return super().has_change_permission(request, obj)
 
     def has_delete_permission(self, request, obj=None):
@@ -191,64 +193,104 @@ class UserProfileAdmin(admin.ModelAdmin):
     def get_trust_level_display(self, obj):
         return f"Lv.{obj.trust_level}"
 
-    actions = [
-        "suspend_temporary",
-        "suspend_permanent",
-        "lift_suspension",
-        "reset_suspension",
-    ]
+    # 停權只能透過違規處分開立或解除（#16）。profile 上的停權欄位是由處分算出來的，
+    # 直接改會和處分紀錄對不起來，所以設成唯讀。
+    actions = ["suspend_temporary", "suspend_permanent", "lift_suspension"]
+
+    def get_readonly_fields(self, request, obj=None):
+        return tuple(super().get_readonly_fields(request, obj)) + (
+            "is_suspended",
+            "suspension_end_date",
+            "suspension_reason",
+        )
+
+    def _issue_suspension(self, request, queryset, action_type, days, description):
+        from accounts.services.violation_service import ViolationService
+
+        count = 0
+        for profile in queryset.select_related("user"):
+            ViolationService.create_violation(
+                user=profile.user,
+                action_type=action_type,
+                severity=Violation.Severity.SEVERE
+                if action_type == Violation.ActionType.PERMANENT_SUSPENSION
+                else Violation.Severity.MODERATE,
+                violation_type=Violation.ViolationType.OTHER,
+                description=description,
+                created_by=request.user,
+                suspension_days=days,
+            )
+            count += 1
+        return count
 
     @admin.action(description="暫時停權（7天）")
     def suspend_temporary(self, request, queryset):
-        count = 0
-        for profile in queryset.filter(is_suspended=False):
-            profile.is_suspended = True
-            profile.suspension_end_date = timezone.now() + timezone.timedelta(days=7)
-            profile.suspension_reason = "管理員執行暫時停權（7天）"
-            profile.save(
-                update_fields=[
-                    "is_suspended",
-                    "suspension_end_date",
-                    "suspension_reason",
-                    "updated_at",
-                ]
-            )
-            count += 1
+        count = self._issue_suspension(
+            request,
+            queryset,
+            Violation.ActionType.TEMPORARY_SUSPENSION,
+            7,
+            "管理員執行暫時停權（7天）",
+        )
         self.message_user(request, f"已對 {count} 位用戶執行暫時停權", messages.SUCCESS)
 
     @admin.action(description="永久停權")
     def suspend_permanent(self, request, queryset):
-        count = queryset.filter(is_suspended=False).update(
-            is_suspended=True,
-            suspension_end_date=None,
-            suspension_reason="管理員執行永久停權",
-            updated_at=timezone.now(),
+        count = self._issue_suspension(
+            request,
+            queryset,
+            Violation.ActionType.PERMANENT_SUSPENSION,
+            None,
+            "管理員執行永久停權",
         )
         self.message_user(request, f"已對 {count} 位用戶執行永久停權", messages.WARNING)
 
-    @admin.action(description="解除停權")
+    @admin.action(description="解除停權（解除所有生效中的停權處分）")
     def lift_suspension(self, request, queryset):
-        count = queryset.filter(is_suspended=True).update(
-            is_suspended=False,
-            suspension_end_date=None,
-            suspension_reason="",
-            updated_at=timezone.now(),
-        )
+        from accounts.services.violation_service import ViolationService
+
+        count = 0
+        for profile in queryset.select_related("user"):
+            if ViolationService.lift_all_suspensions(profile.user, request.user):
+                count += 1
         self.message_user(request, f"已解除 {count} 位用戶的停權狀態", messages.SUCCESS)
 
-    @admin.action(description="重置停權狀態（清除所有停權資訊）")
-    def reset_suspension(self, request, queryset):
-        count = queryset.update(
-            is_suspended=False,
-            suspension_end_date=None,
-            suspension_reason="",
-            updated_at=timezone.now(),
-        )
-        self.message_user(request, f"已重置 {count} 位用戶的停權狀態", messages.SUCCESS)
+
+class ViolationAdminForm(forms.ModelForm):
+    # 由 ViolationAdmin.get_form 帶入目前登入的管理員
+    current_user = None
+
+    class Meta:
+        model = Violation
+        fields = "__all__"
+
+    def clean(self):
+        cleaned = super().clean()
+        if self.instance._state.adding:
+            target = cleaned.get("user")
+            if (
+                self.current_user is not None
+                and target is not None
+                and target.pk == self.current_user.pk
+            ):
+                self.add_error("user", "不能對自己開立處分")
+            from accounts.services.violation_service import (
+                TEMPORARY_SUSPENSION_DAYS_RANGE,
+            )
+
+            low, high = TEMPORARY_SUSPENSION_DAYS_RANGE
+            days = cleaned.get("suspension_days")
+            if cleaned.get("action_type") == Violation.ActionType.TEMPORARY_SUSPENSION:
+                if days is None or not low <= days <= high:
+                    self.add_error(
+                        "suspension_days", f"暫時停權天數需為 {low}～{high} 天"
+                    )
+        return cleaned
 
 
 @admin.register(Violation)
 class ViolationAdmin(admin.ModelAdmin):
+    form = ViolationAdminForm
     list_display = [
         "id",
         "user",
@@ -290,6 +332,11 @@ class ViolationAdmin(admin.ModelAdmin):
         ("系統", {"fields": ("updated_at",), "classes": ["collapse"]}),
     )
 
+    def get_form(self, request, obj=None, change=False, **kwargs):
+        form = super().get_form(request, obj, change=change, **kwargs)
+        form.current_user = request.user
+        return form
+
     @admin.display(description="處分類型")
     def action_type_colored(self, obj):
         colors = {
@@ -304,27 +351,62 @@ class ViolationAdmin(admin.ModelAdmin):
             obj.get_action_type_display(),
         )
 
-    actions = [
-        "issue_warning",
-        "issue_temporary_suspension",
-        "issue_permanent_suspension",
-        "lift_violation",
-    ]
+    # 開立與解除都經過 ViolationService，profile 的停權狀態才會跟著更新（#16）
+    actions = ["lift_violation"]
 
-    @admin.action(description="發出警告")
-    def issue_warning(self, request, queryset):
-        count = queryset.filter(
-            action_type=Violation.ActionType.WARNING, is_active=True
-        ).count()
-        self.message_user(request, f"{count} 筆警告已發出")
+    def get_readonly_fields(self, request, obj=None):
+        fields = list(super().get_readonly_fields(request, obj))
+        if obj is not None:
+            # 已開立的處分不能直接改內容或生效狀態；要解除請用「提前解除處分」
+            fields += [
+                "user",
+                "action_type",
+                "severity",
+                "violation_type",
+                "suspension_days",
+                "is_active",
+                "created_by",
+                "related_appeal",
+            ]
+        else:
+            fields += ["is_active", "created_by"]
+        return fields
+
+    def save_model(self, request, obj, form, change):
+        if change:
+            super().save_model(request, obj, form, change)
+            return
+        from accounts.services.violation_service import ViolationService
+
+        created = ViolationService.create_violation(
+            user=obj.user,
+            action_type=obj.action_type,
+            severity=obj.severity,
+            violation_type=obj.violation_type,
+            description=obj.description,
+            created_by=request.user,
+            suspension_days=obj.suspension_days,
+            related_appeal=obj.related_appeal,
+        )
+        # 讓 admin 後續的導向與訊息指向剛建立的那筆
+        obj.pk = created.pk
+        obj._state.adding = False
 
     @admin.action(description="提前解除處分")
     def lift_violation(self, request, queryset):
+        from accounts.services.violation_service import ViolationService
+
         count = 0
-        for violation in queryset.filter(is_active=True):
-            violation.lift(request.user)
+        targets = queryset.filter(is_active=True).select_related("user")
+        own = targets.filter(user=request.user).count()
+        for violation in targets.exclude(user=request.user):
+            ViolationService.lift_violation(violation, request.user)
             count += 1
         self.message_user(request, f"已解除 {count} 筆處分", messages.SUCCESS)
+        if own:
+            self.message_user(
+                request, f"有 {own} 筆是你自己的處分，不能自己解除", messages.WARNING
+            )
 
 
 @admin.register(Appeal)
@@ -363,27 +445,40 @@ class AppealAdmin(admin.ModelAdmin):
             reverse("accounts:appeal_evidence", args=[obj.pk]),
         )
 
+    # 狀態只能透過 appeal_service 轉換：核准帳號停權申訴時會一併解除處分（#16）
+    def get_readonly_fields(self, request, obj=None):
+        return tuple(super().get_readonly_fields(request, obj)) + (
+            "status",
+            "resolved_by",
+        )
+
     @admin.action(description="標記為審核中")
     def mark_under_review(self, request, queryset):
-        count = queryset.filter(status=Appeal.Status.SUBMITTED).update(
-            status=Appeal.Status.UNDER_REVIEW
-        )
+        count = 0
+        for appeal in queryset.filter(status=Appeal.Status.SUBMITTED):
+            appeal_service.submit_for_review(appeal.pk)
+            count += 1
         self.message_user(request, f"{count} 件申訴已標記為審核中")
 
-    @admin.action(description="審核通過")
+    def _review(self, request, queryset, decision):
+        count = 0
+        pending = queryset.filter(status=Appeal.Status.UNDER_REVIEW)
+        own = pending.filter(user=request.user).count()
+        for appeal in pending.exclude(user=request.user):
+            appeal_service.review_appeal(appeal.pk, request.user, decision)
+            count += 1
+        if own:
+            self.message_user(
+                request, f"有 {own} 件是你自己的申訴，不能自己審核", messages.WARNING
+            )
+        return count
+
+    @admin.action(description="審核通過（帳號停權申訴會一併解除停權）")
     def mark_approved(self, request, queryset):
-        count = queryset.filter(status=Appeal.Status.UNDER_REVIEW).update(
-            status=Appeal.Status.APPROVED,
-            resolved_by=request.user,
-            resolved_at=timezone.now(),
-        )
+        count = self._review(request, queryset, "approve")
         self.message_user(request, f"{count} 件申訴已審核通過")
 
     @admin.action(description="審核駁回")
     def mark_rejected(self, request, queryset):
-        count = queryset.filter(status=Appeal.Status.UNDER_REVIEW).update(
-            status=Appeal.Status.REJECTED,
-            resolved_by=request.user,
-            resolved_at=timezone.now(),
-        )
+        count = self._review(request, queryset, "reject")
         self.message_user(request, f"{count} 件申訴已審核駁回")

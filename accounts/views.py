@@ -30,6 +30,34 @@ logger = logging.getLogger(__name__)
 
 
 @login_required
+def suspended(request):
+    """停權說明頁（#16）。停權中的帳號開其他頁面都會被導到這裡。"""
+    from accounts.services.suspension_check import is_suspended
+
+    if not is_suspended(request.user):
+        return redirect("books:list")
+    profile = request.user.profile
+    pending_appeal = (
+        Appeal.objects.filter(
+            user=request.user,
+            appeal_type=Appeal.AppealType.ACCOUNT_SUSPENSION,
+            status__in=[Appeal.Status.SUBMITTED, Appeal.Status.UNDER_REVIEW],
+        )
+        .order_by("-created_at")
+        .first()
+    )
+    return render(
+        request,
+        "accounts/suspended.html",
+        {
+            "suspension_reason": profile.suspension_reason,
+            "suspension_end_date": profile.suspension_end_date,
+            "pending_appeal": pending_appeal,
+        },
+    )
+
+
+@login_required
 def profile(request):
     """查看個人資料。"""
     logger.info("profile", extra={"user_id": request.user.pk})
@@ -251,7 +279,10 @@ def appeal_create(request):
                 logger.exception("appeal_create failed", extra={"user_id": request.user.pk})
                 messages.error(request, str(e))
     else:
-        form = AppealForm()
+        initial = {}
+        if request.GET.get("type") in Appeal.AppealType.values:
+            initial["appeal_type"] = request.GET["type"]
+        form = AppealForm(initial=initial)
     return render(request, "accounts/appeal_form.html", {"form": form})
 
 

@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}帳號停權中 - Exbooks{% endblock %}
+{% block content %}
+    <header class="flex items-center p-4 pb-2 justify-center sticky top-0 z-10 border-b border-primary/10">
+        <h2 class="text-slate-900 text-xl font-bold leading-tight tracking-tight">帳號停權中</h2>
+    </header>
+    <main class="px-4 py-6 max-w-lg mx-auto w-full space-y-4 pb-24">
+        <section class="bg-white rounded-xl shadow-sm border border-rose-200 p-4 space-y-2">
+            <p class="text-slate-900 font-semibold">
+                {% if suspension_end_date %}
+                    停權到 {{ suspension_end_date|date:"Y-m-d H:i" }}
+                {% else %}
+                    永久停權
+                {% endif %}
+            </p>
+            {% if suspension_reason %}<p class="text-slate-600 text-sm whitespace-pre-line">原因：{{ suspension_reason }}</p>{% endif %}
+            <p class="text-slate-600 text-sm">停權期間只能提出申訴、查看通知、匯出資料，以及完成手上書籍的歸還。</p>
+        </section>
+        <section class="bg-white rounded-xl shadow-sm border border-slate-200 p-4 space-y-3">
+            {% if pending_appeal %}
+                <a href="{% url 'accounts:appeal_detail' pending_appeal.id %}"
+                   class="block text-primary font-medium">你的停權申訴正在處理中，點這裡查看</a>
+            {% else %}
+                <a href="{% url 'accounts:appeal_create' %}?type=account_suspension"
+                   class="block text-primary font-medium">提出停權申訴</a>
+            {% endif %}
+            <a href="{% url 'deals:list' %}" class="block text-primary font-medium">查看交易，完成書籍歸還</a>
+            <a href="{% url 'deals:notification_list' %}"
+               class="block text-primary font-medium">查看通知</a>
+            <a href="{% url 'accounts:export_user_data' %}"
+               class="block text-primary font-medium">匯出我的資料</a>
+            <a href="{% url 'account_logout' %}" class="block text-slate-500">登出</a>
+        </section>
+    </main>
+{% endblock %}
