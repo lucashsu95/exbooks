@@ -20,6 +20,11 @@ class ExchangeEvent(BaseModel):
         DEAL_DECLINED = "deal_declined", _("交易婉拒")
         DEAL_CANCELLED_REQUEST = "deal_cancelled_request", _("申請者取消")
         DEAL_SUPERSEDED = "deal_superseded", _("競價替代取消（BR-15）")
+        DEAL_CANCELLED_BEFORE_MEETING = (
+            "deal_cancelled_before_meeting",
+            _("面交前取消"),
+        )
+        DEAL_MEETING_CONFIRMED = "deal_meeting_confirmed", _("一方確認面交")
         DEAL_MEETING_COMPLETED = "deal_meeting_completed", _("面交完成")
         KEEPER_CHANGED = "keeper_changed", _("持有者變更")
         BOOK_OVERDUE_PROCESSED = "book_overdue_processed", _("到期排程處理")

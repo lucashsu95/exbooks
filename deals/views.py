@@ -150,6 +150,25 @@ def deal_detail(request, pk):
 
     is_overdue = deal_is_overdue(deal)
 
+    # 面交雙方確認（#4）：我是否已確認、對方是否已確認
+    if request.user == deal.applicant:
+        my_meeting_confirmed = bool(deal.applicant_meeting_confirmed_at)
+        other_meeting_confirmed = bool(deal.responder_meeting_confirmed_at)
+    elif request.user == deal.responder:
+        my_meeting_confirmed = bool(deal.responder_meeting_confirmed_at)
+        other_meeting_confirmed = bool(deal.applicant_meeting_confirmed_at)
+    else:
+        my_meeting_confirmed = other_meeting_confirmed = False
+
+    # 開放傳遞書（TF／RG）的結案按鈕：資格與時點皆以 service 為準（#5）
+    can_close_transfer_deal = (
+        deal.status == Deal.Status.MEETED
+        and deal.shared_book.transferability == SharedBook.Transferability.TRANSFER
+        and deal.both_parties_rated
+        and deal_service.can_confirm_return(deal, request.user)
+        and not deal_service.transfer_close_blocked(deal)
+    )
+
     return render(
         request,
         "deals/deal_detail.html",
@@ -168,6 +187,9 @@ def deal_detail(request, pk):
             "is_force_return_receiver": request.user
             == deal_service.get_force_return_receiver(deal),
             "is_overdue": is_overdue,
+            "my_meeting_confirmed": my_meeting_confirmed,
+            "other_meeting_confirmed": other_meeting_confirmed,
+            "can_close_transfer_deal": can_close_transfer_deal,
             "applicant_rating": get_user_rating_info(deal.applicant),
             "responder_rating": get_user_rating_info(deal.responder),
         },
@@ -251,6 +273,28 @@ def deal_cancel(request, pk):
 
 @login_required
 @require_POST
+def deal_cancel_before_meeting(request, pk):
+    """已回應、面交還沒完成時，交易任一方取消。"""
+    deal = get_object_or_404(Deal, pk=pk)
+    _require_deal_party(request, deal)
+
+    if not request.user.has_perm("deals.can_cancel_before_meeting", deal):
+        logger.warning("deal_cancel_before_meeting forbidden", extra={"user_id": request.user.pk, "deal_id": str(pk)})
+        messages.error(request, "您無權取消此交易。")
+        return redirect("deals:detail", pk)
+
+    try:
+        deal_service.cancel_before_meeting(deal, actor=request.user)
+        logger.info("deal_cancel_before_meeting", extra={"user_id": request.user.pk, "deal_id": str(pk)})
+        messages.success(request, "交易已取消，書已回到交易前的狀態。")
+    except Exception as e:
+        logger.exception("deal_cancel_before_meeting failed", extra={"user_id": request.user.pk, "deal_id": str(pk)})
+        messages.error(request, service_error_message(e))
+    return redirect("deals:detail", pk)
+
+
+@login_required
+@require_POST
 def deal_complete_meeting(request, pk):
     """確認面交完成。"""
     deal = get_object_or_404(Deal, pk=pk)
@@ -262,9 +306,12 @@ def deal_complete_meeting(request, pk):
         return redirect("deals:detail", pk)
 
     try:
-        deal_service.complete_meeting(deal)
+        deal = deal_service.complete_meeting(deal, actor=request.user)
         logger.info("deal_complete_meeting", extra={"user_id": request.user.pk, "deal_id": str(pk)})
-        messages.success(request, "面交已完成！請進行評價。")
+        if deal.status == Deal.Status.MEETED:
+            messages.success(request, "面交已完成！請進行評價。")
+        else:
+            messages.success(request, "已確認面交，等對方也確認後面交才算完成。")
     except Exception as e:
         logger.exception("deal_complete_meeting failed", extra={"user_id": request.user.pk, "deal_id": str(pk)})
         messages.error(request, service_error_message(e))
@@ -773,7 +820,7 @@ def deal_confirm_return(request, pk):
 
     # 權限檢查
     if not force and not request.user.has_perm("deals.can_confirm_return", deal):
-        messages.error(request, "只有持有者可以確認歸還。")
+        messages.error(request, "您不是這筆交易可以確認歸還的一方。")
         return redirect("deals:detail", pk)
 
     if force and not request.user.has_perm("deals.can_force_return", deal):

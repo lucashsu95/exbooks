@@ -155,6 +155,18 @@ def notify_deal_cancelled(deal, cancelled_by):
     )
 
 
+def notify_meeting_confirmed_by_other(deal, confirmed_by, recipient):
+    """交易一方已確認面交 → 通知另一方也確認（#4：雙方確認才算面交完成）"""
+    notify(
+        recipient=recipient,
+        notification_type=Notification.NotificationType.DEAL_RESPONDED,
+        title="對方已確認面交，請您也確認",
+        message=f"{display_name_for(confirmed_by)} 已確認書籍「{_book_title(deal.shared_book)}」的面交，您也確認後面交才算完成",
+        deal=deal,
+        shared_book=deal.shared_book,
+    )
+
+
 def notify_deal_meeted(deal):
     """面交完成 → 通知雙方進行評價"""
     for recipient in (deal.applicant, deal.responder):

@@ -34,6 +34,11 @@ urlpatterns = [
     path("<uuid:pk>/accept/", views.deal_accept, name="accept"),
     path("<uuid:pk>/reject/", views.deal_reject, name="reject"),
     path("<uuid:pk>/cancel/", views.deal_cancel, name="cancel"),
+    path(
+        "<uuid:pk>/cancel-before-meeting/",
+        views.deal_cancel_before_meeting,
+        name="cancel_before_meeting",
+    ),
     path("<uuid:pk>/complete/", views.deal_complete_meeting, name="complete"),
     path("<uuid:pk>/message/", views.deal_message_send, name="message_send"),
     path("<uuid:pk>/rate/", views.rating_create, name="rating_create"),

@@ -3,11 +3,13 @@ from .deal_service import (
     accept_deal,
     decline_deal,
     cancel_deal,
+    cancel_before_meeting,
     complete_meeting,
     confirm_return,
     process_book_due,
     validate_deal_applicant,
     can_confirm_return,
+    transfer_close_blocked,
 )
 from .rating_service import create_rating, process_pending_ratings
 from .extension_service import (
@@ -54,11 +56,13 @@ __all__ = [
     "accept_deal",
     "decline_deal",
     "cancel_deal",
+    "cancel_before_meeting",
     "complete_meeting",
     "confirm_return",
     "process_book_due",
     "validate_deal_applicant",
     "can_confirm_return",
+    "transfer_close_blocked",
     # rating_service
     "create_rating",
     "process_pending_ratings",

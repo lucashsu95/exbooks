@@ -32,8 +32,10 @@ from books.services.photo_service import (
 from deals.models import Deal, DealMessage, ExchangeEvent
 from deals.services.exchange_event_service import record_exchange_event
 from deals.services.notification_service import (
+    notify_deal_cancelled,
     notify_deal_requested,
     notify_book_overdue,
+    notify_meeting_confirmed_by_other,
 )
 
 logger = logging.getLogger(__name__)
@@ -125,17 +127,45 @@ def get_force_return_receiver(deal):
 
 def can_confirm_return(deal, user, force=False):
     """
-    歸還確認資格（單一事實來源）：
+    確認歸還（結案）資格（單一事實來源），依交易類別定義（#5）：
 
-    - 一般模式：僅 Responder（持有者）可確認
+    - LN／RS：回應者（owner，收書方）確認收到書後結案
+    - RG：回應者（交回書的持有者）結案；書在面交時已回到 owner，結案不動書
+    - TF：交易雙方任一方皆可結案，但結案「永遠不動書」
+      （是否已到可結案的時點另由 transfer_close_blocked 判斷）
+    - EX：不走確認歸還，由 owner 處置例外（resolve_exception_deal）
     - 強制模式：僅收書方（get_force_return_receiver）可執行
 
     寫側 confirm_return 與讀側 rules.py 的 is_return_confirmer
     predicate（非強制語意）皆以此為準。
     """
+    if user is None or deal is None:
+        return False
+    if deal.deal_type == Deal.DealType.EXCEPT:
+        return False
     if force:
         return user == get_force_return_receiver(deal)
+    if deal.deal_type == Deal.DealType.TRANSFER:
+        return user in (deal.applicant, deal.responder)
     return user == deal.responder
+
+
+def transfer_close_blocked(deal):
+    """
+    傳遞交易（TF）目前是否還不能結案。
+
+    TF 面交後書在申請者（現任持有者）手上、狀態借閱中；
+    到期排程（process_book_due）會把書轉回可移轉，讓下一位接手。
+    在那之前結案會讓到期排程跳過這筆交易，書就永遠停在借閱中，
+    所以「書還在這筆交易的申請者手上借閱中」時不能結案。
+    其他情況（已到期轉回可移轉、已被下一筆交易接手等）結案只是關閉紀錄。
+    """
+    book = deal.shared_book
+    return (
+        deal.deal_type == Deal.DealType.TRANSFER
+        and book.status == SharedBook.Status.OCCUPIED
+        and book.keeper_id == deal.applicant_id
+    )
 
 
 def validate_deal_applicant(applicant, shared_book, deal_type):
@@ -630,29 +660,77 @@ def cancel_deal(deal):
     return deal
 
 
+def _meeting_confirm_field(deal, actor):
+    """回傳 actor 在這筆交易對應的面交確認欄位名稱；非交易雙方回 None。"""
+    if actor is None:
+        return None
+    if actor == deal.applicant:
+        return "applicant_meeting_confirmed_at"
+    if actor == deal.responder:
+        return "responder_meeting_confirmed_at"
+    return None
+
+
 @transaction.atomic
-def complete_meeting(deal):
+def complete_meeting(deal, actor):
     """
-    確認面交完成。
+    交易一方確認面交（#4：雙方都確認才算面交完成）。
 
-    使用 FSM 狀態轉換：RESPONDED → MEETED
+    - 第一位確認者：只記錄確認時間，交易維持「已回應」，通知對方確認
+    - 第二位確認者：狀態轉換 RESPONDED → MEETED
 
-    副作用（由 Signal 處理）：
+    轉換的副作用（由 Deal.complete_meeting 與 Signal 處理）：
     - BR-8: 變更 SharedBook.keeper
     - 書籍狀態依交易類別轉移（見 MEET_STATUS_MAP）
     - 重新計算到期日
     - 發送面交完成通知
 
     依統一鎖序（先交易後書籍）鎖住後重讀再檢查狀態，
-    兩邊同時按確認面交時只有一個會成功。
+    兩邊同時按確認時，後拿到鎖的那一方會看到對方的確認並完成轉換。
+
+    Args:
+        deal: 交易
+        actor: 按下確認的使用者（必須是申請者或回應者）
 
     Raises:
-        ValidationError: 如果狀態轉換不允許
+        PermissionDenied: actor 不是交易雙方
+        ValidationError: 狀態不允許、或 actor 已經確認過
     """
-    logger.info("complete_meeting", extra={"deal_id": deal.id})
+    logger.info(
+        "complete_meeting",
+        extra={"deal_id": deal.id, "actor_id": getattr(actor, "id", None)},
+    )
     deal = _lock_deal_and_book(deal)
-    if not can_proceed(deal.complete_meeting):
+    if deal.status != Deal.Status.RESPONDED:
         raise ValidationError("只有「已回應」狀態的交易可以確認面交")
+
+    field = _meeting_confirm_field(deal, actor)
+    if field is None:
+        raise PermissionDenied("只有交易雙方可以確認面交")
+    if getattr(deal, field):
+        raise ValidationError("您已確認過面交，正在等對方確認")
+
+    setattr(deal, field, timezone.now())
+
+    if not can_proceed(deal.complete_meeting):
+        # 對方還沒確認：只記下這一方的確認
+        deal.save(update_fields=[field, "updated_at"])
+        record_exchange_event(
+            shared_book=deal.shared_book,
+            event_type=ExchangeEvent.EventType.DEAL_MEETING_CONFIRMED,
+            deal=deal,
+            actor=actor,
+            metadata={"deal_type": deal.deal_type},
+        )
+        other = deal.responder if actor == deal.applicant else deal.applicant
+        transaction.on_commit(
+            lambda: notify_meeting_confirmed_by_other(deal, actor, other)
+        )
+        logger.debug(
+            "meeting confirmed by one side",
+            extra={"deal_id": deal.id, "actor_id": actor.id},
+        )
+        return deal
 
     deal.complete_meeting()
     deal.save()
@@ -662,7 +740,7 @@ def complete_meeting(deal):
         shared_book=deal.shared_book,
         event_type=ExchangeEvent.EventType.DEAL_MEETING_COMPLETED,
         deal=deal,
-        actor=deal.applicant,
+        actor=actor,
         metadata={
             "deal_type": deal.deal_type,
             "due_date": str(deal.due_date) if deal.due_date else None,
@@ -687,6 +765,52 @@ def complete_meeting(deal):
             "deal_type": deal.deal_type,
         },
     )
+    return deal
+
+
+@transaction.atomic
+def cancel_before_meeting(deal, actor):
+    """
+    已回應、面交還沒完成時，交易任一方取消（#4 面交卡住時的出口）。
+
+    面交要雙方都確認才算完成；一方一直不確認時，任一方都可以取消，
+    書回到交易前的狀態（見 Deal.cancel_before_meeting），不會有人被硬塞書。
+
+    依統一鎖序（先交易後書籍）鎖住後重讀再檢查狀態：
+    對方剛好按下確認、面交已完成時，取消會被擋下。
+
+    Raises:
+        PermissionDenied: actor 不是交易雙方
+        ValidationError: 交易不是「已回應」
+    """
+    logger.info(
+        "cancel_before_meeting",
+        extra={"deal_id": deal.id, "actor_id": getattr(actor, "id", None)},
+    )
+    deal = _lock_deal_and_book(deal)
+    if deal.status != Deal.Status.RESPONDED:
+        raise ValidationError("只有「已回應」、還沒完成面交的交易可以取消")
+    if _meeting_confirm_field(deal, actor) is None:
+        raise PermissionDenied("只有交易雙方可以取消")
+
+    deal.cancel_before_meeting()
+    deal.save()
+
+    record_exchange_event(
+        shared_book=deal.shared_book,
+        event_type=ExchangeEvent.EventType.DEAL_CANCELLED_BEFORE_MEETING,
+        deal=deal,
+        actor=actor,
+        metadata={
+            "deal_type": deal.deal_type,
+            "book_status": deal.shared_book.status,
+            "applicant_meeting_confirmed": bool(deal.applicant_meeting_confirmed_at),
+            "responder_meeting_confirmed": bool(deal.responder_meeting_confirmed_at),
+        },
+    )
+    transaction.on_commit(lambda: notify_deal_cancelled(deal, actor))
+
+    logger.debug("deal cancelled before meeting", extra={"deal_id": deal.id})
     return deal
 
 
@@ -786,13 +910,16 @@ def _return_book_on_confirm(deal, shared_book):
     """
     確認歸還時依書籍目前狀態處理（shared_book 須已上鎖）。
 
+    - TF：結案永遠不動書（#5：傳遞交易沒有「歸還給 owner」這一步，
+      書由到期排程轉回可移轉後交給下一位，呼叫端已擋下還在借期內的情況）
     - 借閱中 O → 可移轉 T，持有人回到 owner（一般歸還）
     - 應返還 R → 可移轉 T，持有人回到 owner（逾期排程跑過後的歸還）
     - RS 面交後書已在 owner 手上（暫不開放 S）→ 重新上架 T
     - RG 面交後書已在 owner 手上（暫不開放 S）→ 維持 S（owner 收回不再流通）
-    - TF 到期排程已把書轉回可移轉 T → 書不動，只結案
     """
     status = shared_book.status
+    if deal.deal_type == Deal.DealType.TRANSFER:
+        return
     if status in (SharedBook.Status.OCCUPIED, SharedBook.Status.RESTORABLE):
         # 書必須還在這筆交易的借閱者手上；否則是別筆交易借出的，不能動
         if shared_book.keeper_id != deal.applicant_id:
@@ -810,11 +937,6 @@ def _return_book_on_confirm(deal, shared_book):
     elif (
         deal.deal_type == Deal.DealType.REGRESS
         and status == SharedBook.Status.SUSPENDED
-    ):
-        pass
-    elif (
-        deal.deal_type == Deal.DealType.TRANSFER
-        and status == SharedBook.Status.TRANSFERABLE
     ):
         pass
     else:
@@ -860,12 +982,21 @@ def confirm_return(deal, confirmed_by, force=False):
     if deal.status != Deal.Status.MEETED:
         raise ValidationError("只有「已面交」狀態的交易可以確認歸還")
 
-    # 權限檢查：一般模式僅持有者(Responder)可確認、強制模式僅收書方
-    # （判定單一來源見 can_confirm_return）
+    if deal.deal_type == Deal.DealType.EXCEPT:
+        raise ValidationError("例外處理交易由擁有者處置結案，不走確認歸還")
+
+    # 權限檢查：依交易類別決定誰能確認（判定單一來源見 can_confirm_return）
     if not can_confirm_return(deal, confirmed_by, force=force):
         if force:
             raise ValidationError("只有收書方可以強制確認歸還")
-        raise ValidationError("只有持有者可以確認歸還")
+        raise ValidationError("您不是這筆交易可以確認歸還的一方")
+
+    # #5：傳遞交易在借期內書還在現任持有者手上，不能結案
+    # （結案也不會把書收回，見 _return_book_on_confirm）
+    if not force and transfer_close_blocked(deal):
+        raise ValidationError(
+            "傳遞交易要等借期到了、書轉回可移轉後才能結案；結案不會把書收回"
+        )
 
     # 一般模式：雙方完成互評才可確認歸還（強制模式跳過，由系統代評）
     if not force and not deal.both_parties_rated:

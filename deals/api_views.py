@@ -125,6 +125,23 @@ class DealViewSet(
         except Exception as e:
             return Response({"error": service_error_message(e)}, status=status.HTTP_400_BAD_REQUEST)
 
+    @action(detail=True, methods=["post"], url_path="cancel-before-meeting")
+    def cancel_before_meeting(self, request, pk=None):
+        deal = self.get_object()
+        if not request.user.has_perm("deals.can_cancel_before_meeting", deal):
+            return Response(
+                {"error": "You are not a party to this deal."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+        try:
+            deal_service.cancel_before_meeting(deal, actor=request.user)
+            return Response(
+                {"status": "Deal cancelled before meeting."},
+                status=status.HTTP_200_OK,
+            )
+        except Exception as e:
+            return Response({"error": service_error_message(e)}, status=status.HTTP_400_BAD_REQUEST)
+
     @action(detail=True, methods=["post"])
     def complete_meeting(self, request, pk=None):
         deal = self.get_object()
@@ -134,9 +151,14 @@ class DealViewSet(
                 status=status.HTTP_403_FORBIDDEN,
             )
         try:
-            deal_service.complete_meeting(deal)
+            deal = deal_service.complete_meeting(deal, actor=request.user)
+            if deal.status == Deal.Status.MEETED:
+                message = "Meeting marked as complete."
+            else:
+                message = "Meeting confirmed; waiting for the other party."
             return Response(
-                {"status": "Meeting marked as complete."}, status=status.HTTP_200_OK
+                {"status": message, "deal_status": deal.status},
+                status=status.HTTP_200_OK,
             )
         except Exception as e:
             return Response({"error": service_error_message(e)}, status=status.HTTP_400_BAD_REQUEST)

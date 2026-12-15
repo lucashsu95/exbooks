@@ -29,7 +29,6 @@ from books.services.book_service import list_book
 from deals.models import Deal, DealMessage
 from deals.services.deal_service import (
     accept_deal,
-    complete_meeting,
     create_deal,
     create_exception,
     send_deal_message,
@@ -37,6 +36,7 @@ from deals.services.deal_service import (
 from deals.services.overdue_service import batch_process_due_books
 from deals.services.rating_service import create_rating
 from tests.factories import DealFactory, SharedBookFactory, UserFactory
+from tests.helpers import meet
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -69,7 +69,7 @@ def _listed_book(transferability=SharedBook.Transferability.RETURN, days=7):
 def _borrow(book, reader, deal_type):
     deal = create_deal(reader, book, deal_type)
     accept_deal(deal)
-    complete_meeting(_deal(deal.pk))
+    meet(_deal(deal.pk))
     return _deal(deal.pk)
 
 

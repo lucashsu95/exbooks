@@ -41,6 +41,7 @@ from deals.services.deal_service import (
 from deals.services.overdue_service import batch_process_due_books
 from deals.services.rating_service import create_rating
 from tests.factories import SharedBookFactory, UserFactory
+from tests.helpers import meet
 
 
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -83,7 +84,7 @@ def _borrowed(days=7):
     reader = UserFactory()
     deal = create_deal(reader, book, Deal.DealType.LOAN)
     accept_deal(deal)
-    complete_meeting(_deal(deal.pk))
+    meet(_deal(deal.pk))
     return _deal(deal.pk), _book(book.pk), owner, reader
 
 
@@ -128,7 +129,7 @@ class TestExceptionDeclineRestoresBook:
 
         ex2 = create_exception(_book(book.pk), reader)
         accept_deal(_deal(ex2.pk))
-        complete_meeting(_deal(ex2.pk))
+        meet(_deal(ex2.pk))
         resolve_exception_deal(_deal(ex2.pk), "lost")
 
         assert _book(book.pk).status == SharedBook.Status.LOST
@@ -172,7 +173,7 @@ class TestExceptionAutoCancel:
 
         assert _deal(ex_b.pk).status == Deal.Status.CANCELLED
         assert _book(book.pk).status == SharedBook.Status.EXCEPTION
-        complete_meeting(_deal(ex_a.pk))
+        meet(_deal(ex_a.pk))
         resolve_exception_deal(_deal(ex_a.pk), "found")
         assert _deal(ex_a.pk).status == Deal.Status.DONE
 
@@ -272,7 +273,10 @@ class TestDeclineAndMeetingLocked:
         assert _book(book.pk).status == SharedBook.Status.RESERVED
 
     def test_double_complete_meeting_runs_once(self):
-        """雙方同時按確認面交：只轉換一次，持有人與事件不重複。"""
+        """
+        雙方同時按確認面交（各拿舊物件）：後拿到鎖的一方看到對方的確認，
+        只轉換一次；同一方再按一次會被擋下，持有人與事件不重複。
+        """
         book, owner = _listed_book()
         reader = UserFactory()
         deal = create_deal(reader, book, Deal.DealType.LOAN)
@@ -281,9 +285,12 @@ class TestDeclineAndMeetingLocked:
         stale_b = _deal(deal.pk)
         stale_b.shared_book
 
-        complete_meeting(stale_a)
+        stale_c = _deal(deal.pk)
+
+        complete_meeting(stale_a, reader)
+        complete_meeting(stale_b, owner)
         with pytest.raises(ValidationError):
-            complete_meeting(stale_b)
+            complete_meeting(stale_c, reader)
 
         assert _book(book.pk).keeper == reader
         assert (
@@ -343,7 +350,7 @@ class TestLockOrder:
         deal = create_deal(reader, book, Deal.DealType.LOAN)
         accept_deal(deal)
         self._assert_deal_then_book(
-            _lock_order(lambda: complete_meeting(_deal(deal.pk)))
+            _lock_order(lambda: meet(_deal(deal.pk)))
         )
         with days_later(8):
             self._assert_deal_then_book(
