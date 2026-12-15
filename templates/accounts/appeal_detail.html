@@ -54,7 +54,7 @@
             {% if appeal.evidence %}
                 <div>
                     <p class="text-xs font-bold text-slate-500 uppercase tracking-wider mb-1">{% trans "證據文件" %}</p>
-                    <a href="{{ appeal.evidence.url }}"
+                    <a href="{% url 'accounts:appeal_evidence' appeal.id %}"
                        target="_blank"
                        class="text-primary hover:underline text-sm">查看文件</a>
                 </div>

@@ -20,6 +20,11 @@ urlpatterns = [
     path("appeals/new/", views.appeal_create, name="appeal_create"),
     path("appeals/<uuid:appeal_id>/", views.appeal_detail, name="appeal_detail"),
     path(
+        "appeals/<uuid:appeal_id>/evidence/",
+        views.appeal_evidence,
+        name="appeal_evidence",
+    ),
+    path(
         "appeals/<uuid:appeal_id>/cancel/",
         views.appeal_cancel,
         name="appeal_cancel",

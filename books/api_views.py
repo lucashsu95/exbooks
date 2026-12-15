@@ -7,7 +7,11 @@ from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import filters
 from books.models.official_book import OfficialBook
 from books.models.shared_book import SharedBook
-from books.serializers import OfficialBookSerializer, SharedBookSerializer
+from books.serializers import (
+    OfficialBookSerializer,
+    PublicSharedBookSerializer,
+    SharedBookSerializer,
+)
 from books.services import book_service
 
 
@@ -23,9 +27,21 @@ class OfficialBookViewSet(viewsets.ReadOnlyModelViewSet):
     search_fields = ["title", "author", "isbn"]
 
 
+class _SharedBookSearchFilter(filters.SearchFilter):
+    """未登入不能用 condition_description 搜尋（避免拿搜尋結果反推取書地點）。"""
+
+    def get_search_fields(self, view, request):
+        if not request.user.is_authenticated:
+            return getattr(view, "anonymous_search_fields", None)
+        return super().get_search_fields(view, request)
+
+
 class SharedBookViewSet(viewsets.ModelViewSet):
     """
     API endpoint for managing SharedBooks.
+
+    未登入只能讀，而且只看得到可移轉（T）的書，回傳欄位不含持有者身分與
+    condition_description（與公開書單頁 books/views_public.py 同一標準）。
     """
 
     queryset = (
@@ -37,12 +53,27 @@ class SharedBookViewSet(viewsets.ModelViewSet):
     )
     serializer_class = SharedBookSerializer
     permission_classes = [IsAuthenticatedOrReadOnly]
-    filter_backends = [DjangoFilterBackend, filters.SearchFilter]
+    filter_backends = [DjangoFilterBackend, _SharedBookSearchFilter]
     search_fields = [
         "official_book__title",
         "official_book__author",
         "condition_description",
     ]
+    anonymous_search_fields = [
+        "official_book__title",
+        "official_book__author",
+    ]
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if not self.request.user.is_authenticated:
+            queryset = queryset.filter(status=SharedBook.Status.TRANSFERABLE)
+        return queryset
+
+    def get_serializer_class(self):
+        if not self.request.user.is_authenticated:
+            return PublicSharedBookSerializer
+        return super().get_serializer_class()
 
     def get_permissions(self):
         if self.action in ["create", "update", "partial_update", "destroy"]:
