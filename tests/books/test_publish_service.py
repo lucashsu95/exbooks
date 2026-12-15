@@ -43,7 +43,7 @@ def _level1(user):
     return user
 
 
-def _publish_data(isbn="9787770001112", title="新書"):
+def _publish_data(isbn="9787770001116", title="新書"):
     return {
         "isbn": isbn,
         "title": title,
@@ -79,13 +79,13 @@ class TestPublishBook:
         assert shared.keeper == user
         assert shared.listed_at is not None
         assert shared.loan_duration_days == 21
-        assert shared.official_book.isbn == "9787770001112"
+        assert shared.official_book.isbn == "9787770001116"
         assert shared.official_book.title == "新書"
         assert BookPhoto.objects.filter(shared_book=shared).count() == 1
 
     def test_publish_existing_official_book_only_fills_blanks(self):
         user = UserFactory()
-        OfficialBook.objects.create(isbn="9787770001112", title="舊書名")
+        OfficialBook.objects.create(isbn="9787770001116", title="舊書名")
         shared = publish_book(user, _publish_data(title="新書名"), photos=[_jpeg()])
         assert shared.official_book.title == "舊書名"
         assert shared.official_book.author == "作者"
@@ -126,7 +126,7 @@ class TestPublishBook:
         bad = SimpleUploadedFile("x.exe", b"not an image", content_type="application/octet-stream")
         with pytest.raises(ValidationError):
             publish_book(user, _publish_data(), photos=[bad])
-        assert OfficialBook.objects.filter(isbn="9787770001112").count() == 0
+        assert OfficialBook.objects.filter(isbn="9787770001116").count() == 0
         assert SharedBook.objects.count() == 0
 
 

@@ -1,8 +1,11 @@
 from django.contrib.auth.models import AbstractBaseUser
 from rest_framework import serializers
 
+from django.core.exceptions import ValidationError as DjangoValidationError
+
 from accounts.models import UserProfile
 from accounts.services.display_name_service import display_name_for
+from accounts.validators import validate_age_18_or_older
 
 
 class DisplayNameField(serializers.ReadOnlyField):
@@ -50,3 +53,25 @@ class UserProfileSerializer(serializers.ModelSerializer):
             "suspension_end_date",
             "suspension_reason",
         ]
+
+    def validate_birth_date(self, value):
+        """
+        BR-11：出生日期必須年滿 18 歲，而且填過就不能再改或清空。
+
+        之前 PATCH /api/me/ 可以把生日改成任何值或清空，年齡門檻形同虛設。
+        真的填錯需要更正，由管理員在後台處理。
+        """
+        current = self.instance.birth_date if self.instance is not None else None
+        if current is not None:
+            if value != current:
+                raise serializers.ValidationError(
+                    "出生日期填寫後不能修改，如需更正請聯絡管理員。"
+                )
+            return value
+        if value is None:
+            raise serializers.ValidationError("請填寫出生日期。")
+        try:
+            validate_age_18_or_older(value)
+        except DjangoValidationError as e:
+            raise serializers.ValidationError(list(e.messages)) from e
+        return value

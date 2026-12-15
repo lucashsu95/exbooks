@@ -10,6 +10,9 @@ from deals.models import PushSubscription, WebPushConfig
 from deals.services import push_service
 from deals.services.push_service import is_allowed_push_endpoint
 
+# 格式正確的訂閱金鑰：p256dh 為 0x04 開頭的 65 bytes、auth 為 16 bytes（base64url）
+VALID_P256DH = "BBERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERERE"
+VALID_AUTH = "IiIiIiIiIiIiIiIiIiIiIg"
 
 VALID_ENDPOINTS = [
     "https://fcm.googleapis.com/fcm/send/abc123",
@@ -59,7 +62,7 @@ def _subscribe_payload(endpoint):
         {
             "subscription": {
                 "endpoint": endpoint,
-                "keys": {"p256dh": "p" * 20, "auth": "a" * 10},
+                "keys": {"p256dh": VALID_P256DH, "auth": VALID_AUTH},
             }
         }
     )
@@ -112,7 +115,7 @@ class TestSendPushRechecksEndpoint:
         sub = PushSubscription.objects.create(
             user=test_user,
             endpoint="http://169.254.169.254/latest/meta-data/",
-            p256dh="p" * 20,
+            p256dh=VALID_P256DH,
             auth="a" * 10,
         )
         with (

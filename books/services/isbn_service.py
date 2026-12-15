@@ -53,7 +53,121 @@ def normalize_isbn(isbn: str) -> Optional[str]:
         return None
 
 
-def lookup_by_isbn(isbn: str) -> Optional[Dict[str, Any]]:
+def _isbn10_check_digit(first9: str) -> str:
+    total = sum((10 - i) * int(d) for i, d in enumerate(first9))
+    check = (11 - total % 11) % 11
+    return "X" if check == 10 else str(check)
+
+
+def _isbn13_check_digit(first12: str) -> str:
+    total = sum((3 if i % 2 else 1) * int(d) for i, d in enumerate(first12))
+    return str((10 - total % 10) % 10)
+
+
+def canonical_isbn(isbn: str) -> Optional[str]:
+    """
+    共用書目用的 ISBN 正規形式：去掉連字號與空白、驗檢查碼、一律轉成 13 碼。
+
+    同一本書的 10 碼與 13 碼、有沒有連字號，都會得到同一個值，
+    避免共用書目分裂成好幾筆。格式或檢查碼不對時回傳 None。
+    """
+    cleaned = normalize_isbn(isbn or "")
+    if cleaned is None:
+        return None
+    if len(cleaned) == 10:
+        if _isbn10_check_digit(cleaned[:9]) != cleaned[9]:
+            return None
+        first12 = "978" + cleaned[:9]
+        return first12 + _isbn13_check_digit(first12)
+    if not cleaned.startswith(("978", "979")):
+        return None
+    if _isbn13_check_digit(cleaned[:12]) != cleaned[12]:
+        return None
+    return cleaned
+
+
+def isbn_lookup_variants(isbn13: str) -> list[str]:
+    """
+    查既有書目時要比對的寫法：13 碼本身，以及（978 開頭時）對應的 10 碼。
+
+    修正前建立的書目可能存成 10 碼，用這個清單查才不會再多開一筆。
+    """
+    variants = [isbn13]
+    if isbn13.startswith("978"):
+        first9 = isbn13[3:12]
+        variants.append(first9 + _isbn10_check_digit(first9))
+    return variants
+
+
+def verified_catalog_data(isbn: str) -> Optional[Dict[str, str]]:
+    """
+    從外部書目（Google Books，有快取）查到的書名、作者、出版社。
+
+    只回傳外部來源真的有書名的結果；本地資料庫的結果、查詢失敗或查無資料
+    都回傳 None（本地資料可能正是要被查證的那一筆）。
+    """
+    result = lookup_by_isbn(isbn, include_database=False)
+    if not result or result.get("error") or result.get("source") == "database":
+        return None
+    title = (result.get("title") or "").strip()
+    if not title:
+        return None
+    return {
+        "title": title[:200],
+        "author": (result.get("author") or "").strip()[:200],
+        "publisher": (result.get("publisher") or "").strip()[:100],
+    }
+
+
+def _get_first_official_book(candidates: list[str]) -> OfficialBook:
+    """依序找第一筆存在的書目（10 碼與 13 碼寫法都試），都沒有就拋 DoesNotExist。"""
+    for candidate in candidates:
+        try:
+            return OfficialBook.objects.get(isbn=candidate)
+        except OfficialBook.DoesNotExist:
+            continue
+    raise OfficialBook.DoesNotExist
+
+
+def _lookup_in_database(isbn: str) -> Optional[Dict[str, Any]]:
+    """本地 OfficialBook 有這筆就回傳其書目資料，沒有回傳 None。"""
+    candidates = [isbn]
+    canonical = canonical_isbn(isbn)
+    if canonical:
+        candidates += [c for c in isbn_lookup_variants(canonical) if c != isbn]
+    try:
+        official_book = _get_first_official_book(candidates)
+        logger.info(
+            "Book found in database",
+            extra={"isbn": isbn, "title": official_book.title},
+        )
+        result = {
+            "title": official_book.title,
+            "author": official_book.author,
+            "publisher": official_book.publisher,
+            "cover_url": official_book.cover_image.url
+            if official_book.cover_image
+            else "",
+            "isbn": isbn,
+            "source": "database",  # 標記資料來源
+        }
+        return result
+    except OfficialBook.DoesNotExist:
+        logger.info(
+            "ISBN not found in database, checking cache",
+            extra={"isbn": isbn},
+        )
+    except Exception:
+        logger.exception(
+            "Error querying database for ISBN",
+            extra={"isbn": isbn},
+        )
+    return None
+
+
+def lookup_by_isbn(
+    isbn: str, include_database: bool = True
+) -> Optional[Dict[str, Any]]:
     """
     透過 ISBN 查詢書籍資訊（優先查詢本地資料庫，再查快取，最後查 Google Books API）
 
@@ -76,34 +190,11 @@ def lookup_by_isbn(isbn: str) -> Optional[Dict[str, Any]]:
         logger.warning("Invalid ISBN format", extra={"isbn": isbn})
         return None
 
-    # 1. 優先查詢本地資料庫 (OfficialBook)
-    try:
-        official_book = OfficialBook.objects.get(isbn=normalized_isbn)
-        logger.info(
-            "Book found in database",
-            extra={"isbn": normalized_isbn, "title": official_book.title},
-        )
-        result = {
-            "title": official_book.title,
-            "author": official_book.author,
-            "publisher": official_book.publisher,
-            "cover_url": official_book.cover_image.url
-            if official_book.cover_image
-            else "",
-            "isbn": normalized_isbn,
-            "source": "database",  # 標記資料來源
-        }
-        return result
-    except OfficialBook.DoesNotExist:
-        logger.info(
-            "ISBN not found in database, checking cache",
-            extra={"isbn": normalized_isbn},
-        )
-    except Exception:
-        logger.exception(
-            "Error querying database for ISBN",
-            extra={"isbn": normalized_isbn},
-        )
+    # 1. 優先查詢本地資料庫 (OfficialBook)；查證書目時略過（本地資料正是要查證的對象）
+    if include_database:
+        db_result = _lookup_in_database(normalized_isbn)
+        if db_result is not None:
+            return db_result
 
     # 2. 檢查快取（避免重複 API 呼叫）
     cache_key = get_isbn_cache_key(normalized_isbn)

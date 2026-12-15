@@ -475,13 +475,13 @@ def push_subscribe(request):
                 auth,
                 request.META.get("HTTP_USER_AGENT", ""),
             )
-        except ValueError:
+        except ValueError as e:
             logger.warning(
-                "push_subscribe rejected endpoint",
-                extra={"user_id": request.user.pk},
+                "push_subscribe rejected",
+                extra={"user_id": request.user.pk, "reason": str(e)},
             )
             return api_error(
-                message="不支援的推播端點",
+                message=str(e),
                 code=ErrorCode.VALIDATION_ERROR,
                 status=400,
             )

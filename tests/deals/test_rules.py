@@ -88,7 +88,8 @@ class TestPredicates:
         from deals.rules import is_extension_reviewer
 
         assert is_extension_reviewer(owner, extension) is True
-        assert is_extension_reviewer(keeper, extension) is True
+        # #25：只有 owner 能審核，持有者不行
+        assert is_extension_reviewer(keeper, extension) is False
         assert is_extension_reviewer(other_user, extension) is False
 
 

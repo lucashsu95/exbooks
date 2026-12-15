@@ -157,7 +157,7 @@ class TestDownloadCoverSSRF:
 
 def _publish_data():
     return {
-        "isbn": "9787770009991",
+        "isbn": "9787770009990",
         "title": "封面測試",
         "author": "作者",
         "publisher": "出版社",

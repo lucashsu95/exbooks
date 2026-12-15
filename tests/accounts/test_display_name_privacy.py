@@ -255,7 +255,7 @@ class TestNotificationsDoNotLeakEmail:
     def test_extension_texts(self, hidden):
         owner = UserFactory()
         deal = DealFactory(
-            applicant=hidden, responder=owner, shared_book=SharedBookFactory(owner=hidden)
+            applicant=hidden, responder=owner, shared_book=SharedBookFactory(owner=owner)
         )
         ns.notify_extend_requested(LoanExtensionFactory(deal=deal, requested_by=hidden))
         self._assert_notifications_clean(owner)

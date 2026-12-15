@@ -61,6 +61,7 @@ class OfficialBookAdmin(admin.ModelAdmin):
         "author_columns",
         "publisher_display",
         "cover_image_preview",
+        "catalog_verified",
         "created_at",
     )
     search_fields = (
@@ -71,7 +72,7 @@ class OfficialBookAdmin(admin.ModelAdmin):
         "publisher_ref__name",
         "author_links__author__display_name",
     )
-    list_filter = ("category", "publisher_ref")
+    list_filter = ("catalog_verified", "category", "publisher_ref")
     readonly_fields = ("cover_image_preview", "created_at", "updated_at")
     list_per_page = 20
     inlines = [OfficialBookAuthorInline, SharedBookInline]

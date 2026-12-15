@@ -15,12 +15,15 @@ from django.core.cache import cache
 from .chat_orchestrator import CLIENT_TIMEOUT_SECONDS
 
 RATE_LIMIT_PER_MINUTE = 20
+# consent（確認／取消敏感操作）每分鐘次數上限（#20）；正常一輪最多一兩次
+CONSENT_RATE_LIMIT_PER_MINUTE = 30
 # 鎖的保底 TTL：需大於一輪最長時間與用戶端逾時（皆由 orchestrator 時間預算推導），
 # 否則前一輪還在跑時鎖就過期、允許同一使用者並行兩輪
 IN_FLIGHT_TTL_SECONDS = int(CLIENT_TIMEOUT_SECONDS) + 30
 
 _LOCK_PREFIX = "ai_turn_lock:"
 _RATE_PREFIX = "ai_turn_rate:"
+_CONSENT_RATE_PREFIX = "ai_consent_rate:"
 
 
 class TurnRejection(Enum):
@@ -44,15 +47,26 @@ def _lock_key(user_id) -> str:
     return f"{_LOCK_PREFIX}{user_id}"
 
 
-def _hit_rate_limit(user_id) -> bool:
-    key = f"{_RATE_PREFIX}{user_id}:{int(time.time() // 60)}"
+def _count_in_window(prefix, user_id) -> int:
+    key = f"{prefix}{user_id}:{int(time.time() // 60)}"
     cache.add(key, 0, 60)
     try:
-        count = cache.incr(key)
+        return cache.incr(key)
     except ValueError:  # key 剛好過期：視為本視窗第一次
         cache.set(key, 1, 60)
-        count = 1
-    return count > RATE_LIMIT_PER_MINUTE
+        return 1
+
+
+def _hit_rate_limit(user_id) -> bool:
+    return _count_in_window(_RATE_PREFIX, user_id) > RATE_LIMIT_PER_MINUTE
+
+
+def hit_consent_rate_limit(user_id) -> bool:
+    """consent endpoint 的每分鐘限流（#20）；超過回 True。"""
+    return (
+        _count_in_window(_CONSENT_RATE_PREFIX, user_id)
+        > CONSENT_RATE_LIMIT_PER_MINUTE
+    )
 
 
 def begin_turn(user_id) -> Optional[TurnRejection]:

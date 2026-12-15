@@ -8,7 +8,12 @@ from django.views import View
 from .services.chat_orchestrator import ChatOrchestrator
 from .services.consent_service import ConsentStatus, resolve_consent
 from .services.conversation_cache import ConversationCache
-from .services.turn_guard import begin_turn, guard_stream
+from .services.turn_guard import (
+    TurnRejection,
+    begin_turn,
+    guard_stream,
+    hit_consent_rate_limit,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +79,15 @@ class ConsentView(LoginRequiredMixin, View):
     http_method_names = ["post"]
 
     def post(self, request, action, *args, **kwargs):
+        if hit_consent_rate_limit(request.user.pk):
+            logger.info("consent rate limited", extra={"user_id": request.user.pk})
+            return JsonResponse(
+                {
+                    "error": TurnRejection.RATE_LIMITED.message,
+                    "code": TurnRejection.RATE_LIMITED.value,
+                },
+                status=429,
+            )
         data = _parse_json_object(request)
         if data is None:
             logger.warning("consent invalid body", extra={"user_id": request.user.pk, "action": action})

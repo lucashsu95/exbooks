@@ -25,7 +25,7 @@ def sample_image():
 def valid_book_data():
     """有效的書籍表單資料"""
     return {
-        "isbn": "9789571234567",
+        "isbn": "9789571234564",
         "title": "測試書籍",
         "author": "測試作者",
         "publisher": "測試出版社",
