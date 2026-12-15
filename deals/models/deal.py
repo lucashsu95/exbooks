@@ -157,9 +157,13 @@ class Deal(FSMModelMixin, UpdatableModel):
             sibling.auto_cancel()
             sibling.save(update_fields=["status", "updated_at"])
 
-        # 更新書籍狀態為 RESERVED (使用 FSM 方法)
-        shared_book.reserve()
-        shared_book.save()
+        # 書籍狀態依交易類別處理（使用 FSM 方法）：
+        # - LN/TF/RG：書在「可移轉」，接受後轉「已被預約」
+        # - RS：書在「應返還」，維持不動，面交時才轉「暫不開放」
+        # - EX：書在建立時已轉「例外狀況」（或面交時才轉），接受不動書籍
+        if self.deal_type in ACCEPT_RESERVES_BOOK:
+            shared_book.reserve()
+            shared_book.save()
 
     @transition(
         field=status,
@@ -200,14 +204,18 @@ class Deal(FSMModelMixin, UpdatableModel):
             "from": self.status,
             "to": Deal.Status.CANCELLED,
         })
-        from django.utils import timezone
-        from books.models.shared_book import SharedBook
-
+        # BR-14：只有 EX 在建立時改過書籍狀態（→ 例外狀況），取消時才需要還原。
+        # 其他類別建立申請時不動書籍，取消也不動，避免把已下架或已被預約的書
+        # 寫回舊狀態。還原只在書仍是「例外狀況」時才做，並走 FSM 轉換。
+        # 呼叫端（cancel_deal）負責鎖住並重讀書籍。
         shared_book = self.shared_book
-        if self.previous_book_status:
-            SharedBook.objects.filter(pk=shared_book.pk).update(
-                status=self.previous_book_status, updated_at=timezone.now()
-            )
+        if (
+            self.deal_type == Deal.DealType.EXCEPT
+            and shared_book.status == SharedBook.Status.EXCEPTION
+            and self.previous_book_status in SharedBook.EXCEPTION_RESTORABLE
+        ):
+            shared_book.withdraw_exception(self.previous_book_status)
+            shared_book.save(update_fields=["status", "updated_at"])
 
     @transition(
         field=status,
@@ -243,8 +251,9 @@ class Deal(FSMModelMixin, UpdatableModel):
             # 從回應者(手中有書)交給申請者
             shared_book.keeper = self.applicant
         elif self.deal_type in (Deal.DealType.RESTORE, Deal.DealType.REGRESS):
-            # 從申請者(手中有書)交給回應者(Owner)
-            shared_book.keeper = self.responder
+            # 書回到 Owner 手上。RS 的 Owner 是回應者，RG 的 Owner 是申請者，
+            # 所以直接用 owner，不能用 responder（RG 的回應者是交出書的持有者）
+            shared_book.keeper = shared_book.owner
 
         # 更新書籍狀態 - 使用 FSM 方法（MEET_STATUS_MAP 只產生 O/S/E）
         new_status = MEET_STATUS_MAP.get(self.deal_type)
@@ -252,7 +261,11 @@ class Deal(FSMModelMixin, UpdatableModel):
             shared_book.mark_as_borrowed()
         elif new_status == SharedBook.Status.SUSPENDED:
             shared_book.mark_as_suspended()
-        elif new_status == SharedBook.Status.EXCEPTION:
+        elif (
+            new_status == SharedBook.Status.EXCEPTION
+            and shared_book.status != SharedBook.Status.EXCEPTION
+        ):
+            # 經 create_exception 建立的 EX 交易，書在申請時已是例外狀況
             shared_book.declare_exception()
 
         shared_book.save()
@@ -343,3 +356,11 @@ class Deal(FSMModelMixin, UpdatableModel):
         條件：雙方已評價，且為閱畢即還類型。
         """
         return self.both_parties_rated and self.shared_book.transferability == "RETURN"
+
+
+# 接受申請時要把書轉「已被預約」的交易類別（RS/EX 的書不在「可移轉」，不可預約）
+ACCEPT_RESERVES_BOOK = (
+    Deal.DealType.LOAN,
+    Deal.DealType.TRANSFER,
+    Deal.DealType.REGRESS,
+)

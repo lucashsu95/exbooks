@@ -34,7 +34,10 @@ class TestForceReturnDueLogic:
         """[P0] 測試：已逾期時，可以強制歸還。"""
         owner = UserFactory()
         applicant = UserFactory()
-        book = SharedBookFactory(owner=owner, status="O", transferability="RETURN")
+        # 借閱中的書在借閱者（applicant）手上
+        book = SharedBookFactory(
+            owner=owner, keeper=applicant, status="O", transferability="RETURN"
+        )
 
         # 設定到期日為昨天（已逾期）
         due_date = timezone.now().date() - timedelta(days=1)

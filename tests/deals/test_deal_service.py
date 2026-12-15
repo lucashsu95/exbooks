@@ -557,20 +557,22 @@ class TestCancelDeal:
         with pytest.raises(ValidationError, match="已請求"):
             cancel_deal(deal)
 
-    def test_br14_restore_book_status(self):
-        """取消後書籍狀態恢復"""
+    def test_br14_cancel_loan_keeps_book_status(self):
+        """取消借用申請不動書籍狀態（建立申請時本來就沒改書）"""
         book = SharedBookFactory(status="T", transferability="RETURN")
-        deal = DealFactory(
-            shared_book=book,
-            status="Q",
-            previous_book_status="T",
-        )
-        from books.models.shared_book import SharedBook
-
-        SharedBook.objects.filter(pk=book.pk).update(
-            status="V", updated_at=timezone.now()
-        )
+        deal = create_deal(UserFactory(), book, Deal.DealType.LOAN)
+        cancel_deal(deal)
         book.refresh_from_db()
+        assert book.status == "T"
+
+    def test_br14_cancel_exception_restores_book_status(self):
+        """取消例外申請：書從例外狀況回到申請前狀態"""
+        from deals.services.deal_service import create_exception
+
+        book = SharedBookFactory(status="T", transferability="RETURN")
+        deal = create_exception(book, book.keeper, "找不到書")
+        book.refresh_from_db()
+        assert book.status == "E"
         cancel_deal(deal)
         book.refresh_from_db()
         assert book.status == "T"
@@ -638,13 +640,13 @@ class TestCompleteMeeting:
         assert book.status == SharedBook.Status.OCCUPIED
 
     def test_restore_meeting(self):
-        """RS: keeper→responder(owner), book→S"""
+        """RS: keeper→owner, book R→S（接受返還申請時書維持應返還）"""
         owner = UserFactory()
         applicant = UserFactory()
         book = SharedBookFactory(
             owner=owner,
             keeper=applicant,
-            status="V",
+            status="R",
             transferability="RETURN",
         )
         deal = DealFactory(

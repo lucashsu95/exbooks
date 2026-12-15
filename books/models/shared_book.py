@@ -7,7 +7,7 @@ from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.db.models.fields.files import ImageFieldFile
 from django.utils.translation import gettext_lazy as _
-from django_fsm import FSMField, FSMModelMixin, transition
+from django_fsm import RETURN_VALUE, FSMField, FSMModelMixin, transition
 
 from core.models import UpdatableModel
 
@@ -33,6 +33,13 @@ class SharedBook(FSMModelMixin, UpdatableModel):
         EXCEPTION = "E", _("例外狀況")
         LOST = "L", _("已遺失")
         DESTROYED = "D", _("已損毀")
+
+    # 例外狀況撤回時可還原的狀態（與 declare_exception 的 source 一致）
+    EXCEPTION_RESTORABLE = (
+        Status.TRANSFERABLE,
+        Status.OCCUPIED,
+        Status.RESTORABLE,
+    )
 
     official_book = models.ForeignKey(
         "books.OfficialBook",
@@ -194,6 +201,31 @@ class SharedBook(FSMModelMixin, UpdatableModel):
     @transition(
         field=status,
         source=Status.EXCEPTION,
+        target=RETURN_VALUE(
+            Status.TRANSFERABLE,
+            Status.OCCUPIED,
+            Status.RESTORABLE,
+        ),
+    )
+    def withdraw_exception(self, restore_to):
+        """
+        撤回例外狀況（由 EX 交易申請被取消觸發），書籍回到宣告前的狀態。
+
+        狀態轉換：EXCEPTION → TRANSFERABLE/OCCUPIED/RESTORABLE
+        """
+        if restore_to not in self.EXCEPTION_RESTORABLE:
+            raise ValueError(f"例外狀況無法還原為 {restore_to}")
+        logger.info("FSM transition", extra={
+            "model": self.__class__.__name__,
+            "pk": str(self.pk),
+            "from": self.status,
+            "to": restore_to,
+        })
+        return restore_to
+
+    @transition(
+        field=status,
+        source=Status.EXCEPTION,
         target=Status.LOST,
     )
     def mark_as_lost(self):
@@ -327,14 +359,15 @@ class SharedBook(FSMModelMixin, UpdatableModel):
 
     @transition(
         field=status,
-        source=Status.OCCUPIED,
+        source=[Status.OCCUPIED, Status.RESTORABLE],
         target=Status.TRANSFERABLE,
     )
     def mark_as_returned(self):
         """
         標記為已歸還（由 Deal confirm_return 觸發）。
 
-        狀態轉換：OCCUPIED → TRANSFERABLE
+        狀態轉換：OCCUPIED/RESTORABLE → TRANSFERABLE
+        （RESTORABLE：逾期排程已把借閱中的書轉為應返還，之後收書方確認歸還）
         """
         logger.info("FSM transition", extra={
             "model": self.__class__.__name__,
