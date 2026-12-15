@@ -94,8 +94,8 @@ def _borrowed(transferability=SharedBook.Transferability.RETURN, days=7):
 
 
 def _overdue(deal, days):
-    """到期日當天跑到期排程（書 O → R 或 O → T）。"""
-    with days_later(days):
+    """到期日隔天跑到期排程（書 O → R 或 O → T）；到期日當天還在借期內。"""
+    with days_later(days + 1):
         process_book_due(_deal(deal.pk))
 
 
@@ -151,9 +151,18 @@ class TestCancelDoesNotRestoreBook:
         assert _book(deal.shared_book_id).status == SharedBook.Status.OCCUPIED
 
     def test_cancel_exception_on_listed_book(self):
-        """owner 自己持有的可借書申請例外後取消：回到可移轉。"""
-        book, owner = _listed_book()
-        ex = create_exception(book, owner, "找不到書")
+        """
+        開放傳遞書到期後回到可移轉（還在借閱者手上），借閱者申請例外後取消：
+        回到可移轉。（owner 自己手上的書不能申請例外，那是跟自己交易）
+        """
+        deal, owner, reader = _borrowed(
+            transferability=SharedBook.Transferability.TRANSFER, days=7
+        )
+        _overdue(deal, 7)
+        book = _book(deal.shared_book_id)
+        assert book.status == SharedBook.Status.TRANSFERABLE
+
+        ex = create_exception(book, reader, "找不到書")
         assert _book(book.pk).status == SharedBook.Status.EXCEPTION
 
         cancel_deal(ex)
@@ -250,12 +259,12 @@ class TestConfirmReturnAfterDue:
         assert book.keeper == owner
 
     def test_normal_return_on_due_day_after_overdue_job(self):
-        """到期當天排程先跑，雙方互評後 owner 一般確認歸還：成功。"""
+        """到期隔天排程先跑，雙方互評後 owner 一般確認歸還：成功。"""
         deal, owner, reader = _borrowed(days=7)
         _overdue(deal, 7)
         _rate_both(deal)
 
-        with days_later(7):
+        with days_later(8):
             confirm_return(_deal(deal.pk), confirmed_by=owner)
 
         assert _deal(deal.pk).status == Deal.Status.DONE

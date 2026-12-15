@@ -1,6 +1,14 @@
 #!/bin/bash
 set -e
 
+# 用法：
+#   docker-entrypoint.sh                 → web：migrate、collectstatic、啟動 Gunicorn
+#   docker-entrypoint.sh <指令> [參數…]  → 只等資料庫，然後執行該指令
+#                                          （celery worker / beat 走這條，見 docker-compose.yml）
+#
+# 以前不管 compose 給什麼 command 都會跑 Gunicorn，celery_worker、celery_beat
+# 兩個容器其實都在跑網站，排程與背景通知從來沒有執行過。
+
 echo "Waiting for database..."
 python << 'EOF'
 import time, os, socket
@@ -18,6 +26,12 @@ for i in range(30):
 else:
     print("Database not available after 60s, starting anyway...")
 EOF
+
+if [ "$#" -gt 0 ]; then
+    # migrate 只由 web 執行，避免多個容器同時跑 migration
+    echo "Starting: $*"
+    exec "$@"
+fi
 
 echo "Running migrations..."
 python manage.py migrate --noinput

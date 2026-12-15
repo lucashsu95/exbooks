@@ -19,6 +19,9 @@ services:
 
   web:
     build: .
+    # web、celery_worker、celery_beat 共用同一個 image：
+    # deploy.sh 只重建 web，up -d 時 celery 兩個容器也會換成新版
+    image: exbook-app:latest
     restart: unless-stopped
     mem_limit: 768m
     cpus: "1.00"
@@ -31,15 +34,18 @@ services:
     environment:
       DJANGO_SETTINGS_MODULE: exbook.prod_settings
       HOME: /app
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
     volumes:
       - static_data:/app/staticfiles
       - media_data:/app/media
 
   celery_worker:
     build: .
+    image: exbook-app:latest
     restart: unless-stopped
     mem_limit: 768m
     cpus: "1.00"
+    # docker-entrypoint.sh 收到指令時會直接執行它（不會再跑 Gunicorn）
     command: celery -A exbook worker -l info -c 2
     depends_on:
       db:
@@ -49,11 +55,13 @@ services:
     env_file: .env
     environment:
       DJANGO_SETTINGS_MODULE: exbook.prod_settings
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
     volumes:
       - media_data:/app/media
 
   celery_beat:
     build: .
+    image: exbook-app:latest
     restart: unless-stopped
     mem_limit: 256m
     cpus: "0.50"
@@ -66,6 +74,7 @@ services:
     env_file: .env
     environment:
       DJANGO_SETTINGS_MODULE: exbook.prod_settings
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
 
   nginx:
     image: nginx:1-alpine

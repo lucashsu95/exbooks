@@ -34,10 +34,14 @@ def is_involved(user, deal):
     return is_applicant(user, deal) | is_responder(user, deal)
 
 
-# 交易當事人（見 GLOSSARY）：applicant / responder / 書籍 owner / keeper。
+# 交易當事人（見 GLOSSARY）：applicant / responder / 書籍 owner。
 # 交易詳情、子路由可見性、留言、面交照片、API 可見範圍都用這一條規則；
 # 查詢集版本見 deal_party_q（欄位清單須與此一致）。
-is_deal_party = is_involved | is_owner | is_keeper
+#
+# 「書籍目前的 keeper」不算當事人：交易當下的持有者一定是 applicant 或
+# responder（LN/EX 由 keeper 發起或回應、RS/TF/RG 同理），多加 keeper
+# 只會讓「之後才拿到書的人」看到以前每一筆交易的私訊與面交照片。
+is_deal_party = is_involved | is_owner
 
 
 def deal_party_q(user, prefix=""):
@@ -48,7 +52,6 @@ def deal_party_q(user, prefix=""):
         Q(**{f"{prefix}applicant": user})
         | Q(**{f"{prefix}responder": user})
         | Q(**{f"{prefix}shared_book__owner": user})
-        | Q(**{f"{prefix}shared_book__keeper": user})
     )
 
 

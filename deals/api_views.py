@@ -70,7 +70,7 @@ class DealViewSet(
             return Response({"error": service_error_message(e)}, status=status.HTTP_400_BAD_REQUEST)
 
     def get_queryset(self):
-        # 可見範圍 = 交易當事人（applicant / responder / owner / keeper），
+        # 可見範圍 = 交易當事人（applicant / responder / owner），
         # 與 Web 交易詳情同一規則（deals.rules.is_deal_party）
         return self.queryset.filter(deal_party_q(self.request.user))
 

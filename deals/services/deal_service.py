@@ -166,6 +166,11 @@ def validate_deal_applicant(applicant, shared_book, deal_type):
         # BR-10: 不能借閱自己貢獻或持有的書籍（LG/TF）
         raise ValidationError("不能對自己貢獻或持有的書籍發起此交易")
 
+    # 不能跟自己交易：例如書在 owner 自己手上時發起例外處理，
+    # applicant 和 responder 會是同一人，可以自己接受、自己評自己、刷完成筆數
+    if applicant == _get_responder(shared_book, deal_type):
+        raise ValidationError("不能跟自己交易：這本書目前就在你自己手上")
+
 
 # ============================================================================
 # 交易建立
@@ -687,11 +692,24 @@ def process_book_due(deal):
         logger.debug("process_book_due skipped: not MEETED", extra={"deal_id": deal.id})
         return
 
-    if not deal.due_date or deal.due_date > timezone.now().date():
+    # 到期日當天還在借期內，過了到期日才處理（與 is_overdue、強制歸還一致）
+    if not deal.due_date or deal.due_date >= timezone.now().date():
         logger.debug("process_book_due skipped: not due yet", extra={"deal_id": deal.id})
         return
 
     shared_book = deal.shared_book
+
+    # 書必須還是借閱中、而且在這筆交易的借閱者手上；
+    # 否則是舊交易，不能拿去動下一位借閱者的書、扣下一位的分數
+    if (
+        shared_book.status != SharedBook.Status.OCCUPIED
+        or shared_book.keeper_id != deal.applicant_id
+    ):
+        logger.debug(
+            "process_book_due skipped: book not with this deal's applicant",
+            extra={"deal_id": deal.id, "book_status": shared_book.status},
+        )
+        return
 
     if shared_book.transferability == SharedBook.Transferability.RETURN:
         # BR-12: 「閱畢即還」書籍到期 = 逾期
