@@ -7,10 +7,8 @@
 """
 
 from django.core.management.base import BaseCommand
-from django.db.models import Q
-from django.utils import timezone
 
-from deals.services.overdue_service import batch_process_due_books, meeted_deals
+from deals.services.overdue_service import batch_process_due_books, due_deals_to_process
 
 
 class Command(BaseCommand):
@@ -26,11 +24,10 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         dry_run = options["dry_run"]
 
-        # 查詢所有已到期且書籍仍為借閱中的交易（BR-12 骨架，見 meeted_deals）
-        today = timezone.now().date()
-        overdue_deals = meeted_deals(
-            Q(due_date__lte=today), book_must_be_occupied=True
-        ).select_related("shared_book__official_book", "applicant", "responder")
+        # 與排程同一份查詢（見 due_deals_to_process）
+        overdue_deals = due_deals_to_process().select_related(
+            "shared_book__official_book", "applicant", "responder"
+        )
 
         count = overdue_deals.count()
 

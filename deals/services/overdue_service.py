@@ -1,6 +1,6 @@
 import logging
 
-from django.db.models import Q
+from django.db.models import F, Q
 from django.utils import timezone
 from datetime import timedelta
 
@@ -139,14 +139,31 @@ def get_overdue_status(deal):
         return "severe"
 
 
+def due_deals_to_process(today=None):
+    """
+    到期排程要處理的交易（排程與 process_due_books 指令共用的單一來源）。
+
+    條件：
+    - MEETED、有到期日，且到期日「已經過了」（due_date < 今天）。
+      到期日當天還在借期內，不算逾期（與 is_overdue、強制歸還的判斷一致）。
+    - 只有 LN / TF 有到期日要處理。
+    - 書還是借閱中 O，而且「還在這筆交易的借閱者手上」。
+      舊交易（例如走返還流程後一直停在已面交的借用）不會再拿去處理
+      下一位借閱者手上的書。
+    """
+    if today is None:
+        today = timezone.now().date()
+    return meeted_deals(Q(due_date__lt=today), book_must_be_occupied=True).filter(
+        deal_type__in=(Deal.DealType.LOAN, Deal.DealType.TRANSFER),
+        shared_book__keeper=F("applicant"),
+    )
+
+
 def batch_process_due_books() -> dict:
-    """處理所有已到期借閱交易，回傳處理結果摘要。"""
+    """處理所有已過到期日的借閱交易，回傳處理結果摘要。"""
     from deals.services import deal_service
 
-    today = timezone.now().date()
-    overdue_deals = meeted_deals(
-        Q(due_date__lte=today), book_must_be_occupied=True
-    ).select_related(
+    overdue_deals = due_deals_to_process().select_related(
         "shared_book__official_book", "applicant__profile", "responder__profile"
     )
 
@@ -157,6 +174,9 @@ def batch_process_due_books() -> dict:
             processed += 1
         except Exception:
             errors += 1
+            logger.exception(
+                "process_book_due failed", extra={"deal_id": deal.id}
+            )
     logger.info(
         "batch_process_due_books",
         extra={

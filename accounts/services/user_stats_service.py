@@ -31,7 +31,8 @@ def get_user_rating_summary(user):
             'overall_average': 整體平均分,
         }
     """
-    ratings = Rating.objects.filter(ratee=user)
+    # 自己評自己的舊資料不算
+    ratings = Rating.objects.filter(ratee=user).exclude(rater=user)
 
     result = ratings.aggregate(
         total_ratings=Count("id"),

@@ -43,6 +43,10 @@ def create_rating(
     else:
         raise ValidationError("只有交易雙方可以評價")
 
+    # 不能評自己（舊資料裡可能有 applicant == responder 的自我交易）
+    if ratee == rater:
+        raise ValidationError("不能評價自己")
+
     try:
         rating = Rating._default_manager.create(
             deal=deal,

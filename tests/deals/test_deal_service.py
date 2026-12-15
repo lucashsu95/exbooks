@@ -117,8 +117,8 @@ class TestCreateDeal:
 
     @pytest.mark.parametrize("status", ["T", "O", "R"])
     def test_except_valid_statuses(self, status):
-        """EX: T/O/R 皆可（申請者為持有者）"""
-        book = SharedBookFactory(status=status)
+        """EX: T/O/R 皆可（申請者為持有者；持有者不是 owner 本人）"""
+        book = SharedBookFactory(status=status, keeper=UserFactory())
         deal = create_deal(book.keeper, book, Deal.DealType.EXCEPT)
         assert deal.deal_type == Deal.DealType.EXCEPT
 
@@ -131,7 +131,9 @@ class TestCreateDeal:
             create_deal(applicant, book, Deal.DealType.LOAN)
 
     def test_br3_restore_requires_return(self):
-        book = SharedBookFactory(status="R", transferability="TRANSFER")
+        book = SharedBookFactory(
+            status="R", transferability="TRANSFER", keeper=UserFactory()
+        )
         with pytest.raises(ValidationError, match="閱畢即還"):
             create_deal(book.keeper, book, Deal.DealType.RESTORE)
 
@@ -145,7 +147,9 @@ class TestCreateDeal:
 
     def test_br4_regress_requires_transfer(self):
         owner = UserFactory()
-        book = SharedBookFactory(owner=owner, status="T", transferability="RETURN")
+        book = SharedBookFactory(
+            owner=owner, keeper=UserFactory(), status="T", transferability="RETURN"
+        )
         with pytest.raises(ValidationError, match="開放傳遞"):
             create_deal(owner, book, Deal.DealType.REGRESS)
 
@@ -166,7 +170,9 @@ class TestCreateDeal:
     # --- BR-6: RS 需書籍狀態 R ---
 
     def test_br6_restore_requires_restorable(self):
-        book = SharedBookFactory(status="T", transferability="RETURN")
+        book = SharedBookFactory(
+            status="T", transferability="RETURN", keeper=UserFactory()
+        )
         with pytest.raises(ValidationError, match="應返還"):
             create_deal(book.keeper, book, Deal.DealType.RESTORE)
 
@@ -569,7 +575,9 @@ class TestCancelDeal:
         """取消例外申請：書從例外狀況回到申請前狀態"""
         from deals.services.deal_service import create_exception
 
-        book = SharedBookFactory(status="T", transferability="RETURN")
+        book = SharedBookFactory(
+            status="T", transferability="TRANSFER", keeper=UserFactory()
+        )
         deal = create_exception(book, book.keeper, "找不到書")
         book.refresh_from_db()
         assert book.status == "E"
@@ -693,6 +701,12 @@ class TestCompleteMeeting:
 # ============================================================
 # process_book_due — BR-12
 # ============================================================
+def _hand_book_to_applicant(deal):
+    """面交後書在借閱者手上（applicant = keeper），到期排程只處理這種交易。"""
+    deal.applicant = deal.shared_book.keeper
+    deal.save(update_fields=["applicant", "updated_at"])
+
+
 class TestProcessBookDue:
     def test_return_book_overdue(self):
         """閱畢即還到期 → R"""
@@ -703,6 +717,7 @@ class TestProcessBookDue:
             status="M",
             due_date=timezone.now().date() - timedelta(days=1),
         )
+        _hand_book_to_applicant(deal)
         process_book_due(deal)
         book.refresh_from_db()
         assert book.status == SharedBook.Status.RESTORABLE
@@ -716,6 +731,7 @@ class TestProcessBookDue:
             status="M",
             due_date=timezone.now().date() - timedelta(days=1),
         )
+        _hand_book_to_applicant(deal)
         process_book_due(deal)
         book.refresh_from_db()
         assert book.status == SharedBook.Status.TRANSFERABLE
@@ -728,6 +744,7 @@ class TestProcessBookDue:
             status="M",
             due_date=timezone.now().date() + timedelta(days=10),
         )
+        _hand_book_to_applicant(deal)
         process_book_due(deal)
         book.refresh_from_db()
         assert book.status == SharedBook.Status.OCCUPIED
@@ -740,6 +757,7 @@ class TestProcessBookDue:
             status="D",
             due_date=timezone.now().date() - timedelta(days=1),
         )
+        _hand_book_to_applicant(deal)
         process_book_due(deal)
         book.refresh_from_db()
         assert book.status == SharedBook.Status.OCCUPIED
@@ -752,6 +770,7 @@ class TestProcessBookDue:
             status="M",
             due_date=None,
         )
+        _hand_book_to_applicant(deal)
         process_book_due(deal)
         book.refresh_from_db()
         assert book.status == SharedBook.Status.OCCUPIED
@@ -771,6 +790,7 @@ class TestProcessBookDue:
             status="M",
             due_date=timezone.now().date() - timedelta(days=1),
         )
+        _hand_book_to_applicant(deal)
         process_book_due(deal)
         assert (
             Notification.objects.filter(
@@ -807,6 +827,7 @@ class TestProcessBookDue:
         # 初始逾期次數
         initial_count = keeper.profile.overdue_count
 
+        _hand_book_to_applicant(deal)
         process_book_due(deal)
 
         # 驗證逾期次數 +1
@@ -836,6 +857,7 @@ class TestProcessBookDue:
 
         initial_count = keeper.profile.overdue_count
 
+        _hand_book_to_applicant(deal)
         process_book_due(deal)
 
         # 驗證逾期次數不變

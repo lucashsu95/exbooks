@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from django.conf import settings
 from django.contrib.auth.models import Group
 from django.core.exceptions import ValidationError
-from django.db.models import Q
+from django.db.models import F, Q
 from django.utils import timezone
 
 from deals.models import Deal
@@ -175,9 +175,14 @@ def get_user_metrics(user) -> UserMetrics:
         UserMetrics: 包含完成交易數、逾期次數、評價均分
     """
     # 取得完成交易數
-    completed_deals = Deal.objects.filter(
-        Q(applicant=user) | Q(responder=user), status=Deal.Status.DONE
-    ).count()
+    # 自我交易（applicant == responder）不算：舊資料裡可能有，重算時排除
+    completed_deals = (
+        Deal.objects.filter(
+            Q(applicant=user) | Q(responder=user), status=Deal.Status.DONE
+        )
+        .exclude(applicant=F("responder"))
+        .count()
+    )
 
     # 取得逾期次數
     overdue_count = user.profile.overdue_count

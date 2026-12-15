@@ -128,7 +128,11 @@ class TestDealCreateBookSetNotClientSettable:
 
 
 class TestDealApiPartyScope:
-    """審查後修正：API 交易可見範圍 = 交易當事人（含 owner / keeper）。"""
+    """API 交易可見範圍 = 交易當事人（applicant / responder / owner）。
+
+    書籍目前的 keeper 若不是這筆交易的雙方，就是「之後才拿到書的人」，
+    不能看到舊交易與其私訊。
+    """
 
     def setup_method(self):
         self.owner = UserFactory()
@@ -146,9 +150,9 @@ class TestDealApiPartyScope:
         rows = res.data["results"] if isinstance(res.data, dict) else res.data
         return {str(row["id"]) for row in rows}
 
-    def test_owner_and_keeper_see_deal_in_list(self):
+    def test_owner_sees_deal_but_later_keeper_does_not(self):
         assert self._ids(self.owner) == {str(self.deal.pk)}
-        assert self._ids(self.keeper) == {str(self.deal.pk)}
+        assert self._ids(self.keeper) == set()
 
     def test_outsider_list_is_empty_and_retrieve_404(self):
         outsider = UserFactory()
@@ -156,9 +160,9 @@ class TestDealApiPartyScope:
         url = reverse("deals:deal-detail", kwargs={"pk": self.deal.pk})
         assert _client(outsider).get(url).status_code == 404
 
-    def test_keeper_can_retrieve(self):
+    def test_later_keeper_cannot_retrieve(self):
         url = reverse("deals:deal-detail", kwargs={"pk": self.deal.pk})
-        assert _client(self.keeper).get(url).status_code == 200
+        assert _client(self.keeper).get(url).status_code == 404
 
     def test_owner_can_create_message(self):
         res = _client(self.owner).post(

@@ -1,7 +1,8 @@
 """
 交易 Web 端存取控制回歸測試（H-1 / M-1）。
 
-- H-1：交易詳情（含私訊）僅限 applicant / responder / 書籍 owner / keeper。
+- H-1：交易詳情（含私訊）僅限 applicant / responder / 書籍 owner。
+  書籍「之後」的 keeper 不算當事人，看不到舊交易的私訊。
 - M-1：接受 / 拒絕 / 取消交易只接受 POST（防止 <img> GET 觸發 CSRF）；
   allauth 登出不接受 GET。
 """
@@ -107,9 +108,9 @@ class TestDealPartyRule:
     def test_is_deal_party_is_composed_from_existing_predicates(self):
         from deals import rules as deal_rules
 
-        assert deal_rules.is_deal_party.name == "((is_involved | is_owner) | is_keeper)"
+        assert deal_rules.is_deal_party.name == "(is_involved | is_owner)"
 
-    @pytest.mark.parametrize("who", ["applicant", "responder", "owner", "keeper"])
+    @pytest.mark.parametrize("who", ["applicant", "responder", "owner"])
     def test_every_party_matches(self, who):
         from deals.rules import is_deal_party
 
@@ -118,9 +119,15 @@ class TestDealPartyRule:
             "applicant": deal.applicant,
             "responder": deal.responder,
             "owner": owner,
-            "keeper": keeper,
         }[who]
         assert is_deal_party(user, deal) is True
+
+    def test_later_keeper_is_not_a_party(self):
+        """書後來到別人手上：那個人不是這筆舊交易的當事人。"""
+        from deals.rules import is_deal_party
+
+        deal, _, keeper = _isolated_party_deal()
+        assert is_deal_party(keeper, deal) is False
 
     def test_outsider_and_anonymous_do_not_match(self):
         from django.contrib.auth.models import AnonymousUser
