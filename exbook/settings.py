@@ -245,6 +245,10 @@ SOCIALACCOUNT_AUTO_SIGNUP = True
 SOCIALACCOUNT_EMAIL_REQUIRED = True
 SOCIALACCOUNT_EMAIL_VERIFICATION = "mandatory"
 SOCIALACCOUNT_QUERY_EMAIL = True
+# Google 登入的 email 對到既有帳號時，交給 allauth 處理（雙邊都已驗證才登入並連結；
+# 本地端是否已驗證由 ExbookSocialAccountAdapter.can_authenticate_by_email 把關）。
+SOCIALACCOUNT_EMAIL_AUTHENTICATION = True
+SOCIALACCOUNT_EMAIL_AUTHENTICATION_AUTO_CONNECT = True
 
 # Custom social signup form
 SOCIALACCOUNT_FORMS = {
