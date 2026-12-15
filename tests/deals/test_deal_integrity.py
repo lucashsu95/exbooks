@@ -172,6 +172,77 @@ class TestBorrowingLimits:
 # ============================================================
 
 
+def _first_query_in_transaction(queries):
+    """回傳 transaction（測試裡是 savepoint）開始後的第一個查詢。"""
+    sqls = [q["sql"] for q in queries]
+    for i, sql in enumerate(sqls):
+        if sql.upper().startswith("SAVEPOINT"):
+            for later in sqls[i + 1 :]:
+                if not later.upper().startswith(("SAVEPOINT", "RELEASE")):
+                    return later
+    raise AssertionError("找不到 transaction 內的查詢")
+
+
+class TestBorrowQuotaLockOrder:
+    """
+    審查必修：MySQL REPEATABLE READ 在第一次一般讀取就固定畫面。
+    申請與接受都必須「先鎖申請者 profile」，之後才讀信用等級、數交易，
+    不然平行的第二筆數的是舊畫面，兩筆會一起通過冊數上限。
+    SQLite 沒有 FOR UPDATE，這裡檢查查詢順序。
+    """
+
+    def test_create_locks_profile_before_any_read(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        book = _listed_book()
+        applicant = UserFactory()
+        with _limits(), CaptureQueriesContext(connection) as ctx:
+            create_deal(applicant, book, Deal.DealType.LOAN)
+        first = _first_query_in_transaction(ctx.captured_queries)
+        assert "exbook_user_profile" in first
+        assert first.count("SELECT") == 1
+
+    def test_accept_locks_profile_before_deal_and_book(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        book = _listed_book()
+        applicant = UserFactory()
+        with _limits():
+            deal = create_deal(applicant, book, Deal.DealType.LOAN)
+        deal = Deal.objects.get(pk=deal.pk)
+        with _limits(), CaptureQueriesContext(connection) as ctx:
+            accept_deal(deal)
+        first = _first_query_in_transaction(ctx.captured_queries)
+        assert "exbook_user_profile" in first
+
+    def test_update_book_locks_book_before_catalog_read(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        from books.services.book_service import update_book
+
+        book = _listed_book()
+        data = {
+            "title": "",
+            "author": "",
+            "publisher": "",
+            "category": "",
+            "transferability": book.transferability,
+            "min_trust_level": book.min_trust_level,
+            "condition_description": "",
+            "loan_duration_days": book.loan_duration_days,
+        }
+        with (
+            patch("books.services.book_service.assert_book_edit_permission"),
+            CaptureQueriesContext(connection) as ctx,
+        ):
+            update_book(book, book.owner, data)
+        first = _first_query_in_transaction(ctx.captured_queries)
+        assert "exbook_shared_book" in first
+
+
 class TestDealPhotoDeletion:
     def test_deal_photo_cannot_be_deleted(self, client):
         deal = DealFactory(status=Deal.Status.MEETED)

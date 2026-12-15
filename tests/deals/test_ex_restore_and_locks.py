@@ -23,6 +23,7 @@ from django.core.exceptions import ValidationError
 from django.db.models.query import QuerySet
 from django.utils import timezone
 
+from accounts.models import UserProfile
 from books.models import SharedBook
 from books.services.book_service import list_book
 from deals.models import Deal, ExchangeEvent, Notification
@@ -336,7 +337,7 @@ def _lock_order(call):
 
 
 class TestLockOrder:
-    """每個交易 service 都先鎖交易、再鎖書籍。"""
+    """每個交易 service 都先鎖交易、再鎖書籍（借閱類的接受會先鎖申請者 profile）。"""
 
     def _assert_deal_then_book(self, locked):
         assert locked[:2] == [Deal, SharedBook]
@@ -346,7 +347,9 @@ class TestLockOrder:
         d1 = create_deal(UserFactory(), book, Deal.DealType.LOAN)
         d2 = create_deal(UserFactory(), book, Deal.DealType.LOAN)
         self._assert_deal_then_book(_lock_order(lambda: decline_deal(_deal(d1.pk))))
-        self._assert_deal_then_book(_lock_order(lambda: accept_deal(_deal(d2.pk))))
+        # 借閱類的接受先鎖申請者 profile（#26 審查必修），之後才是交易 → 書籍
+        locked = _lock_order(lambda: accept_deal(_deal(d2.pk)))
+        assert locked[:3] == [UserProfile, Deal, SharedBook]
 
         book2, _ = _listed_book()
         d3 = create_deal(UserFactory(), book2, Deal.DealType.LOAN)

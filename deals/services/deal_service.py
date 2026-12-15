@@ -317,6 +317,8 @@ def _create_deal(
     # 借閱權限檢查 (Trust Level - Groups)
     limits = None
     if deal_type in BORROW_DEAL_TYPES:
+        # 先鎖申請者的 profile，再做任何讀取（#26，見 _lock_borrower_profile）
+        _lock_borrower_profile(applicant.pk)
         trust_level, limits = _applicant_borrowing_limits(applicant)
 
         if trust_level < shared_book.min_trust_level:
@@ -326,11 +328,8 @@ def _create_deal(
                 f" 需至少 {shared_book.min_trust_level}。"
             )
 
-        # 鎖住申請者的 profile 再數（#26）：同一人平行送出的申請會排隊，
-        # 不會全部讀到同一個「目前借閱數」一起通過上限
-        UserProfile.objects.select_for_update().only("pk").filter(
-            user=applicant
-        ).first()
+        # profile 已在最前面鎖住：同一人平行送出的申請會排隊，
+        # 後到的那筆在這裡數得到先到那筆剛建立的交易
         active_deals = Deal.objects.filter(
             applicant=applicant,
             status__in=ACTIVE_DEAL_STATUSES,
@@ -571,6 +570,7 @@ def upload_deal_photos(deal, uploader, photos, caption=""):
 # ============================================================================
 #
 # 鎖序（全部交易 service 一致）：先鎖交易，再鎖書籍。
+# 借閱類交易的申請與接受，會在這之前先鎖申請者 profile（見 _lock_borrower_profile）。
 # 鎖住後一律重讀，再檢查狀態，避免用過期資料覆寫同時發生的轉換。
 # 同一本書的多筆交易（accept 的 BR-15 自動取消）在鎖住書之後才讀取。
 
@@ -589,17 +589,33 @@ def _lock_deal_and_book(deal):
 
 
 
+def _lock_borrower_profile(user_id):
+    """
+    鎖住借閱者的 profile（#26 借閱冊數上限的併發保護）。
+
+    同一人的借閱申請與接受都先拿這把鎖，所以會排隊執行。這個鎖必須是
+    transaction 裡的第一個查詢：正式環境的 MySQL 是 REPEATABLE READ，
+    第一次一般讀取就會固定畫面；如果先讀了信用等級或交易，再鎖再數，
+    後到的那筆數的是舊畫面，看不到先到那筆剛 commit 的交易，兩筆會一起通過上限。
+    鎖之後才建立畫面，就看得到。
+
+    鎖序：借閱者 profile → 交易 → 書籍。只用 user_id 鎖，不先讀 user 物件。
+    """
+    UserProfile.objects.select_for_update().filter(user_id=user_id).values_list(
+        "pk", flat=True
+    ).first()
+
+
 def _assert_borrow_quota_on_accept(deal):
     """
     接受時重驗申請者的借閱冊數（#26）：申請後信用等級可能下降，
     或同一人有多筆申請同時被接受。
 
     只數已接受、尚未結束的借閱（RESPONDED／MEETED），還在申請中的不算；
-    呼叫端已鎖交易與書，這裡再鎖申請者 profile（鎖序：交易 → 書 → profile）。
+    呼叫端（accept_deal）已在最前面鎖住申請者 profile，再鎖交易與書。
     """
     applicant = deal.applicant
     _, limits = _applicant_borrowing_limits(applicant)
-    UserProfile.objects.select_for_update().only("pk").filter(user=applicant).first()
     accepted = (
         Deal.objects.filter(
             applicant=applicant,
@@ -631,6 +647,10 @@ def accept_deal(deal):
         ValidationError: 如果狀態轉換不允許
     """
     logger.info("accept_deal", extra={"deal_id": deal.id})
+    # 借閱類交易先鎖申請者 profile，再鎖交易與書（#26，見 _lock_borrower_profile）。
+    # 交易類別建立後不會變，用傳進來的物件判斷即可，不先查資料庫
+    if deal.deal_type in BORROW_DEAL_TYPES:
+        _lock_borrower_profile(deal.applicant_id)
     # 行鎖：確保接受流程原子性，防止併發接受 (Phase 1-4)
     deal = _lock_deal_and_book(deal)
 

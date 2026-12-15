@@ -368,7 +368,9 @@ def assert_terms_change_allowed(book, new_transferability):
     當時的設定申請的，交易進行中改掉等於單方改條款。借期則在申請時
     鎖在交易上（Deal.loan_duration_days），owner 之後改不影響既有交易。
 
-    需在 transaction 內呼叫：會鎖住書籍那一列，與交易流程同一把鎖。
+    需在 transaction 內、且在任何一般讀取之前呼叫：會鎖住書籍那一列，
+    與交易流程同一把鎖；MySQL REPEATABLE READ 的畫面在第一次一般讀取時固定，
+    先讀了別的東西，後面數進行中交易就可能看不到別人剛 commit 的交易。
 
     Raises:
         ValidationError: 有進行中的交易且流通方式要變更
@@ -407,11 +409,13 @@ def update_book(book, user, data, photos=()):
     assert_book_edit_permission(user)
 
     with transaction.atomic():
+        # ModelForm 驗證時已把新值寫進 book，這裡以資料庫的值比對。
+        # 要排在 transaction 的第一個查詢：MySQL REPEATABLE READ 在第一次一般讀取
+        # 就固定畫面，先鎖書再讀進行中交易，才看得到別人剛 commit 的交易
+        assert_terms_change_allowed(book, data["transferability"])
+
         # 共用書目只補空白欄位，不覆寫其他 owner 也看得到的內容
         fill_blank_catalog_fields(book.official_book, data)
-
-        # ModelForm 驗證時已把新值寫進 book，這裡以資料庫的值比對
-        assert_terms_change_allowed(book, data["transferability"])
 
         book.transferability = data["transferability"]
         book.min_trust_level = data["min_trust_level"]
