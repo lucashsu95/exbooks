@@ -28,7 +28,9 @@ from django_fsm import can_proceed
 
 from books.models import BookPhoto, OfficialBook, SharedBook, WishListItem
 from books.services import cover_service
+from books.services.photo_service import check_photo_quota
 from books.services.photo_service import validate_and_process as process_book_photo
+from core.constants import MAX_PHOTOS_PER_BOOK
 from deals.services.notification_service import notify_book_available
 
 logger = logging.getLogger(__name__)
@@ -297,6 +299,7 @@ def publish_book(owner, data, photos=(), cover=None, cover_url=""):
         ValidationError: 照片驗證/處理失敗
     """
     isbn = data["isbn"]
+    photos = check_photo_quota(0, photos, MAX_PHOTOS_PER_BOOK)
     with _delete_saved_files_on_error() as saved_files, transaction.atomic():
         off_book, created = OfficialBook.objects.get_or_create(
             isbn=isbn,
@@ -408,11 +411,17 @@ def update_book(book, user, data, photos=()):
     """
     assert_book_edit_permission(user)
 
+    photos = list(photos)
     with transaction.atomic():
         # ModelForm 驗證時已把新值寫進 book，這裡以資料庫的值比對。
         # 要排在 transaction 的第一個查詢：MySQL REPEATABLE READ 在第一次一般讀取
         # 就固定畫面，先鎖書再讀進行中交易，才看得到別人剛 commit 的交易
         assert_terms_change_allowed(book, data["transferability"])
+
+        if photos:
+            # 上面已鎖住書，這裡再數照片，平行上傳不會一起超過上限
+            existing = book.photos.filter(deal__isnull=True).count()
+            check_photo_quota(existing, photos, MAX_PHOTOS_PER_BOOK)
 
         # 共用書目只補空白欄位，不覆寫其他 owner 也看得到的內容
         fill_blank_catalog_fields(book.official_book, data)
