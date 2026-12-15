@@ -37,6 +37,14 @@ class OfficialBook(UpdatableModel):
         verbose_name=_("封面圖片"),
     )
     description = models.TextField(blank=True, verbose_name=_("書籍簡介"))
+    catalog_verified = models.BooleanField(
+        default=False,
+        verbose_name=_("書目已查證"),
+        help_text=_(
+            "書名、作者、出版社來自外部書目（Google Books）；"
+            "未查證的書目由使用者自填，請管理員抽查"
+        ),
+    )
 
     publisher_ref = models.ForeignKey(
         "books.Publisher",

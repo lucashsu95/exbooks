@@ -610,8 +610,10 @@ class TestRequestRenewalOwnership:
         from ai.services.tool_registry import request_renewal
         from tests.factories import SharedBookFactory
 
-        book = SharedBookFactory(status="O")
-        deal = DealFactory(shared_book=book, status="M")
+        # 借閱中：書在借閱者（applicant）手上
+        borrower = UserFactory()
+        book = SharedBookFactory(status="O", keeper=borrower)
+        deal = DealFactory(shared_book=book, status="M", applicant=borrower)
 
         result = request_renewal(deal.applicant, deal.pk)
         assert str(deal.pk) in result

@@ -8,6 +8,7 @@ from crispy_forms.helper import FormHelper
 from crispy_forms.layout import Layout, Field, Div, HTML
 
 from .models import SharedBook, OfficialBook, BookSet
+from .services.isbn_service import canonical_isbn
 
 
 class BookSearchForm(forms.Form):
@@ -80,7 +81,7 @@ class MultipleFileInput(Input):
 
 class BookAddForm(forms.ModelForm):
     isbn = forms.CharField(
-        max_length=13,
+        max_length=20,
         label="ISBN",
         widget=forms.TextInput(
             attrs={
@@ -157,6 +158,13 @@ class BookAddForm(forms.ModelForm):
             Field("loan_duration_days"),
             Field("photos"),
         )
+
+    def clean_isbn(self):
+        """正規化成 13 碼並驗檢查碼，同一本書的不同寫法都對到同一筆共用書目。"""
+        isbn = canonical_isbn(self.cleaned_data.get("isbn", ""))
+        if isbn is None:
+            raise forms.ValidationError("ISBN 格式或檢查碼不正確，請確認後再輸入。")
+        return isbn
 
     def clean(self):
         """驗證表單資料，確保至少上傳一張書況照片"""

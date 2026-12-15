@@ -4,7 +4,6 @@
 """
 
 import io
-from unittest.mock import patch
 
 import pytest
 from django.core.exceptions import ValidationError
@@ -21,7 +20,7 @@ from tests.factories import SharedBookFactory, UserFactory
 
 pytestmark = pytest.mark.django_db
 
-ISBN = "9787770009999"
+ISBN = "9787770009990"
 
 
 def _jpeg(
@@ -267,11 +266,7 @@ class TestCoverRechecksAfterLock:
         shared = SharedBookFactory(official_book=ob)
 
         downloaded = ContentFile(_jpeg().read(), name="dl.jpg")
-        with patch(
-            "books.services.book_service.cover_service.fetch_cover_image",
-            return_value=downloaded,
-        ):
-            _attach_cover(stale, shared, None, "https://example.com/c.jpg")
+        _attach_cover(stale, shared, None, downloaded)
 
         ob.refresh_from_db()
         assert ob.cover_image.name == fresh.cover_image.name

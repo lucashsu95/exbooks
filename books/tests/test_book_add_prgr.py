@@ -34,7 +34,7 @@ def _photo_bytes() -> bytes:
 
 def _add_payload(**overrides) -> dict:
     payload = {
-        "isbn": "9789861234567",
+        "isbn": "9789861234564",
         "title": "測試書籍",
         "author": "測試作者",
         "publisher": "",

@@ -21,6 +21,8 @@ class LoanExtension(FSMModelMixin, UpdatableModel):
 
     MIN_EXTRA_DAYS = 7
     MAX_EXTRA_DAYS = 30
+    # 每筆交易已核准延長天數的合計上限（#25）
+    MAX_TOTAL_EXTRA_DAYS = 60
 
     class Status(models.TextChoices):
         PENDING = "PENDING", _("待審核")

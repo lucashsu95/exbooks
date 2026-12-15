@@ -1,3 +1,4 @@
+import re
 import secrets
 from typing import Any, Dict, Optional
 
@@ -15,6 +16,8 @@ class ConsentStore:
 
     CACHE_PREFIX = "ai_consent:"
     TTL = 600
+    # secrets.token_urlsafe(32) 固定是 43 個 base64url 字元（#20）
+    TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{43}")
 
     @classmethod
     def create(cls, user_id: Any, tool: str, args: Dict[str, Any]) -> str:
@@ -28,16 +31,22 @@ class ConsentStore:
 
     @classmethod
     def consume(cls, user_id: Any, token: Optional[str]) -> Optional[Dict[str, Any]]:
-        """取回並銷毀（one-shot）；token 缺失或 user 不符都回 None。"""
-        if not token:
+        """
+        取回並銷毀（one-shot）；token 缺失、格式不對、不存在或 user 不符都回 None。
+
+        格式不對或 token 不存在時完全不寫 cache（#20）：以前任何偽造 token 都會
+        寫一筆 claimed key，大量送出可以把其他人的 consent、對話紀錄與限流
+        計數擠出 cache。
+        """
+        if not isinstance(token, str) or not cls.TOKEN_RE.fullmatch(token):
             return None
         key = f"{cls.CACHE_PREFIX}{token}"
-        # 先宣告再取回：add() 具 SET NX 語義（Redis/LocMem 皆原子），
+        payload = cache.get(key)
+        if payload is None or payload["user_id"] != user_id:
+            return None
+        # 確認是自己的 token 才宣告：add() 具 SET NX 語義（Redis/LocMem 皆原子），
         # 並發雙 POST 只有一筆能宣告成功（Django 5.2 尚無 get_delete）
         if not cache.add(f"{key}:claimed", True, cls.TTL):
             return None
-        payload = cache.get(key)
         cache.delete(key)
-        if payload is None or payload["user_id"] != user_id:
-            return None
         return payload

@@ -4,12 +4,15 @@ Web Push 發送服務。
 封裝 pywebpush 套件，提供發送 Web Push 通知的功能。
 """
 
+import base64
+import binascii
 import json
 import logging
 from typing import Optional
 from urllib.parse import urlsplit
 
 from django.conf import settings
+from django.db import transaction
 
 from deals.models import PushSubscription, WebPushConfig
 
@@ -60,6 +63,39 @@ def is_allowed_push_endpoint(endpoint: object) -> bool:
         for suffix in PUSH_ENDPOINT_WILDCARD_SUFFIXES
     )
 
+# 每位使用者同時啟用的訂閱上限（#21）：超過時停用最舊的，新的照常生效。
+# 一般人手機＋電腦＋幾個瀏覽器用不到這麼多；沒有上限時單一帳號可以
+# 灌上萬筆訂閱，讓每則通知都對外發上萬次 POST。
+MAX_ACTIVE_SUBSCRIPTIONS_PER_USER = 10
+# 對 Push 服務發送的連線／讀取逾時（秒）
+PUSH_SEND_TIMEOUT_SECONDS = 10
+# Push 服務回這些狀態碼代表訂閱已不能用（不存在、已過期、金鑰不符），直接停用
+DEAD_SUBSCRIPTION_STATUS_CODES = frozenset({403, 404, 410})
+
+
+def _b64url_len(value: object) -> int | None:
+    """base64url（可無補齊）解碼後的位元組長度；格式不對回 None。"""
+    if not isinstance(value, str) or not value or len(value) > 200:
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
+    except (binascii.Error, ValueError):
+        return None
+    return len(raw)
+
+
+def is_valid_subscription_keys(p256dh: object, auth: object) -> bool:
+    """
+    檢查瀏覽器給的訂閱金鑰格式（#21）。
+
+    p256dh 是未壓縮的 P-256 公鑰（65 bytes，0x04 開頭），auth 是 16 bytes。
+    """
+    if _b64url_len(p256dh) != 65 or _b64url_len(auth) != 16:
+        return False
+    raw = base64.urlsafe_b64decode(p256dh + "=" * (-len(p256dh) % 4))
+    return raw[0] == 0x04
+
+
 # 嘗試載入 pywebpush
 try:
     from pywebpush import webpush, WebPushException
@@ -76,21 +112,49 @@ def subscribe(
     """
     建立或更新使用者的 Push 訂閱（同一 endpoint 不重複）。
 
-    endpoint 不在白名單時拋 ValueError，由呼叫端轉成 400。
+    endpoint 不在白名單或金鑰格式不對時拋 ValueError，由呼叫端轉成 400。
+    同一使用者啟用中的訂閱超過 MAX_ACTIVE_SUBSCRIPTIONS_PER_USER 時，
+    停用最舊的幾筆（#21）。
     回傳 (訂閱, 是否新建)。
     """
     if not is_allowed_push_endpoint(endpoint):
         raise ValueError("不支援的推播端點")
-    return PushSubscription.objects.update_or_create(
-        endpoint=endpoint,
-        defaults={
-            "user": user,
-            "p256dh": p256dh,
-            "auth": auth,
-            "user_agent": user_agent[:500],
-            "is_active": True,
-        },
+    if not is_valid_subscription_keys(p256dh, auth):
+        raise ValueError("推播訂閱金鑰格式不正確")
+    with transaction.atomic():
+        subscription, created = PushSubscription.objects.update_or_create(
+            endpoint=endpoint,
+            defaults={
+                "user": user,
+                "p256dh": p256dh,
+                "auth": auth,
+                "user_agent": user_agent[:500],
+                "is_active": True,
+            },
+        )
+        _deactivate_oldest_beyond_cap(user, keep_pk=subscription.pk)
+    return subscription, created
+
+
+def _deactivate_oldest_beyond_cap(user, keep_pk) -> None:
+    """保留剛訂閱的這筆，加上其餘最新建立的幾筆，總數不超過上限。"""
+    others = list(
+        PushSubscription.objects.filter(user=user, is_active=True)
+        .exclude(pk=keep_pk)
+        .order_by("-created_at")
+        .values_list("pk", flat=True)[: MAX_ACTIVE_SUBSCRIPTIONS_PER_USER - 1]
     )
+    keep = [keep_pk, *others]
+    stale = (
+        PushSubscription.objects.filter(user=user, is_active=True)
+        .exclude(pk__in=keep)
+        .update(is_active=False)
+    )
+    if stale:
+        logger.info(
+            "push subscriptions over cap deactivated",
+            extra={"user_id": user.pk, "deactivated": stale},
+        )
 
 
 def send_push_notification(
@@ -175,6 +239,7 @@ def send_push_notification(
                 "sub": config.subject
                 or f"mailto:noreply@{settings.SITE_ID}.example.com",
             },
+            timeout=PUSH_SEND_TIMEOUT_SECONDS,
         )
         logger.info(
             "Push sent successfully",
@@ -196,13 +261,14 @@ def send_push_notification(
             },
         )
 
-        # 如果是 410 Gone，表示訂閱已失效，停用該訂閱
-        if e.response and e.response.status_code == 410:
+        # 403／404／410：訂閱不存在、已過期或金鑰不符，停用避免每次通知都再打一次（#21）
+        status_code = getattr(e.response, "status_code", None)
+        if status_code in DEAD_SUBSCRIPTION_STATUS_CODES:
             subscription.is_active = False
             subscription.save(update_fields=["is_active"])
             logger.info(
-                "subscription deactivated (410)",
-                extra={"subscription_id": subscription.id},
+                "subscription deactivated",
+                extra={"subscription_id": subscription.id, "status_code": status_code},
             )
 
         return False

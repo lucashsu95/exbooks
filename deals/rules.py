@@ -86,7 +86,7 @@ def is_extension_reviewer(user, extension):
     # delegate 到 service 單一來源，不另寫身分規則
     from .services import extension_service
 
-    return extension_service.is_owner_or_keeper_reviewer(
+    return extension_service.is_owner_reviewer(
         extension.deal.shared_book, user
     )
 

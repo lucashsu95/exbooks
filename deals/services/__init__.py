@@ -18,7 +18,7 @@ from .extension_service import (
     reject_extension,
     cancel_extension,
     is_extension_eligible,
-    is_owner_or_keeper_reviewer,
+    is_owner_reviewer,
 )
 from .notification_service import (
     notify,
@@ -72,7 +72,7 @@ __all__ = [
     "reject_extension",
     "cancel_extension",
     "is_extension_eligible",
-    "is_owner_or_keeper_reviewer",
+    "is_owner_reviewer",
     # notification_service
     "notify",
     "notify_deal_requested",

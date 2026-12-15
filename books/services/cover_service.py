@@ -6,7 +6,7 @@ cover_url 來自使用者輸入，下載時必須防範：
   都必須是公網位址，且不可落在會內嵌 IPv4 的 IPv6 轉譯／隧道前綴
   （NAT64、6to4、Teredo）；
   實際連線釘選到已驗證的 IP（Host header + TLS SNI 保留原主機名），
-  避免 DNS rebinding；不跟隨重導向；短 timeout；大小上限。
+  避免 DNS rebinding；不跟隨重導向；短 timeout 加上整體下載時限；大小上限。
 - 儲存型 XSS：下載內容必須是 JPG / PNG（與 photo_service 相同的格式白名單），
   經 photo_service 重新編碼為 JPEG 後才儲存，檔名一律 cover_filename()
   （不採用 URL 的副檔名）。
@@ -17,6 +17,7 @@ cover_url 來自使用者輸入，下載時必須防範：
 import io
 import ipaddress
 import socket
+import time
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
@@ -39,7 +40,10 @@ BLOCKED_IPV6_NETWORKS = tuple(
     )
 )
 MAX_COVER_BYTES = 5 * 1024 * 1024
+# 每次連線／讀取的逾時；httpx 的 timeout 只管單一動作，不是整體時限
 TIMEOUT_SECONDS = 5
+# 整個下載的總時限（#19）：對方每 4 秒送 1 byte 也不會無限拖下去
+TOTAL_DEADLINE_SECONDS = 15
 
 
 def _make_client():
@@ -102,6 +106,7 @@ def download_cover(url):
     host_header = f"[{host}]" if ":" in host else host
 
     buf = bytearray()
+    deadline = time.monotonic() + TOTAL_DEADLINE_SECONDS
     with _make_client() as client:
         with client.stream(
             "GET",
@@ -120,6 +125,8 @@ def download_cover(url):
                 buf.extend(chunk)
                 if len(buf) > MAX_COVER_BYTES:
                     raise ValidationError("封面檔案過大。")
+                if time.monotonic() > deadline:
+                    raise ValidationError("封面下載逾時。")
     return bytes(buf)
 
 

@@ -162,11 +162,18 @@ class UserProfileFactory(factory.django.DjangoModelFactory):
         return super()._create(model_class, *args, **kwargs)
 
 
+def _valid_isbn13(n: int) -> str:
+    """產生檢查碼正確的 978 開頭 ISBN-13（發布流程會驗檢查碼）。"""
+    first12 = f"978{n:09d}"
+    total = sum((3 if i % 2 else 1) * int(d) for i, d in enumerate(first12))
+    return first12 + str((10 - total % 10) % 10)
+
+
 class OfficialBookFactory(factory.django.DjangoModelFactory):
     class Meta:
         model = OfficialBook
 
-    isbn = factory.Sequence(lambda n: f"{9780000000000 + n}")
+    isbn = factory.Sequence(_valid_isbn13)
     title = factory.LazyAttribute(lambda _: _get_next_title())
     author = factory.LazyAttribute(lambda _: random.choice(TEXTBOOK_DATA["authors"]))
     publisher = factory.LazyAttribute(

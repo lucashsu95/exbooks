@@ -14,6 +14,7 @@ Service 層負責：
 """
 
 import logging
+import uuid
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
@@ -28,10 +29,18 @@ from django_fsm import can_proceed
 
 from books.models import BookPhoto, OfficialBook, SharedBook, WishListItem
 from books.services import cover_service
+from books.services.isbn_service import (
+    canonical_isbn,
+    isbn_lookup_variants,
+    verified_catalog_data,
+)
 from books.services.photo_service import check_photo_quota
 from books.services.photo_service import validate_and_process as process_book_photo
 from core.constants import MAX_PHOTOS_PER_BOOK
-from deals.services.notification_service import notify_book_available
+from deals.services.notification_service import (
+    notify_book_available,
+    recently_notified_wishers,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -63,19 +72,25 @@ def list_book(shared_book):
     shared_book.listed_at = timezone.now()
     shared_book.save()
 
-    # 通知願望書車中的使用者此書已可借閱
-    wish_items = WishListItem.objects.filter(
-        official_book=shared_book.official_book,
-    ).select_related("user")
+    # 通知願望書車中的使用者此書已可借閱；冷卻期內已通知過的人不再發（#22）
+    already = recently_notified_wishers(shared_book.official_book)
+    wish_items = (
+        WishListItem.objects.filter(official_book=shared_book.official_book)
+        .exclude(user_id__in=already)
+        .select_related("user")
+    )
+    notified = 0
     for item in wish_items:
         notify_book_available(item.user, shared_book)
+        notified += 1
 
     logger.info(
         "book listed",
         extra={
             "book_id": shared_book.id,
             "owner_id": shared_book.owner_id,
-            "wish_notified": wish_items.count(),
+            "wish_notified": notified,
+            "wish_skipped_cooldown": len(already),
         },
     )
 
@@ -201,23 +216,54 @@ def _save_cover(
     instance.save(update_fields=["cover_image", "updated_at"])
 
 
+def _download_cover_outside_transaction(
+    isbn: str, uploaded_cover: UploadedFile | None, cover_url: str
+) -> File | None:
+    """
+    在 transaction 外先下載 cover_url 的封面（#19）。
+
+    下載是對外連線，可能被慢速回應拖住；放在 transaction 內會一直佔著 DB
+    連線與 OfficialBook 的鎖。有上傳封面、沒有網址、或共用書目已有封面時
+    不下載。下載或處理失敗只記錄日誌、回傳 None，不中斷發布。
+    """
+    if uploaded_cover or not cover_url:
+        return None
+    existing_cover = (
+        OfficialBook.objects.filter(isbn=isbn)
+        .values_list("cover_image", flat=True)
+        .first()
+    )
+    if existing_cover:
+        return None
+    try:
+        # SSRF 防護、總時限、圖片驗證與重新編碼（一律 .jpg），見 cover_service
+        return cover_service.fetch_cover_image(cover_url, uuid.uuid4().hex)
+    except Exception:
+        logger.exception(
+            "cover download failed",
+            extra={"isbn": isbn, "cover_url": cover_url},
+        )
+        return None
+
+
 def _attach_cover(
     official_book: OfficialBook,
     shared_book: SharedBook,
     uploaded_cover: UploadedFile | None = None,
-    cover_url: str = "",
+    downloaded_cover: File | None = None,
     saved_files: SavedFiles | None = None,
 ) -> None:
     """
     附上封面（需在 transaction 內呼叫）。
 
-    共用書目沒有封面時視同空白欄位：上傳檔（優先）或下載 cover_url 補到
-    OfficialBook。共用書目已有封面時，上傳檔只存到這一冊的 SharedBook，
-    不取代其他人看到的共用封面；cover_url 則略過。
+    共用書目沒有封面時視同空白欄位：上傳檔（優先）或事先下載好的封面
+    （見 _download_cover_outside_transaction）補到 OfficialBook。共用書目
+    已有封面時，上傳檔只存到這一冊的 SharedBook，不取代其他人看到的
+    共用封面；下載的封面則捨棄。
 
     上傳檔一律走書況照片的驗證／重新編碼流程（JPG/PNG、5MB、輸出 .jpg），
     不合法時 raise ValidationError。是否「仍為空白」在鎖住 OfficialBook 後
-    重新判斷，併發發布不會互相覆寫封面。下載失敗只記錄日誌、不中斷發布。
+    重新判斷，併發發布不會互相覆寫封面。
     寫入的檔案記錄到 saved_files，供事務回滾時清除。
     """
     if uploaded_cover:
@@ -230,21 +276,7 @@ def _attach_cover(
             official_book.cover_image = locked.cover_image.name
         return
 
-    if not cover_url or official_book.cover_image:
-        return
-
-    try:
-        # SSRF 防護 + 圖片驗證與重新編碼（一律 .jpg），見 cover_service
-        cover_file = cover_service.fetch_cover_image(cover_url, official_book.pk)
-    except Exception:
-        logger.exception(
-            "cover download failed",
-            extra={
-                "official_book_id": official_book.pk,
-                "isbn": official_book.isbn,
-                "cover_url": cover_url,
-            },
-        )
+    if downloaded_cover is None:
         return
 
     locked = _lock_official_book(official_book)
@@ -252,7 +284,7 @@ def _attach_cover(
         # 下載期間已有人補上共用封面：捨棄下載結果，不覆寫
         official_book.cover_image = locked.cover_image.name
         return
-    _save_cover(locked, cover_file, saved_files)
+    _save_cover(locked, downloaded_cover, saved_files)
     official_book.cover_image = locked.cover_image.name
 
 
@@ -265,16 +297,98 @@ def _create_book_photo(shared_book, uploader, image):
     )
 
 
+# 由外部書目查證覆寫的欄位（分類外部來源沒有，仍由使用者補空白）
+VERIFIED_CATALOG_FIELDS = ("title", "author", "publisher")
+
+
+def resolve_catalog_isbn(raw_isbn: str) -> tuple[str, OfficialBook | None]:
+    """
+    把使用者輸入的 ISBN 轉成共用書目的鍵，並找出既有書目。
+
+    ISBN 先正規化成 13 碼並驗檢查碼（見 isbn_service.canonical_isbn），
+    格式或檢查碼不對直接擋下。既有書目若是修正前以 10 碼建立的，沿用它的
+    isbn，不另開一筆。
+
+    Returns:
+        (書目要用的 isbn, 既有的 OfficialBook 或 None)
+
+    Raises:
+        ValidationError: ISBN 格式或檢查碼不正確
+    """
+    isbn = canonical_isbn(raw_isbn)
+    if isbn is None:
+        raise ValidationError("ISBN 格式或檢查碼不正確，請確認後再發布。")
+    existing = (
+        OfficialBook.objects.filter(isbn__in=isbn_lookup_variants(isbn))
+        .order_by("created_at")
+        .first()
+    )
+    return (existing.isbn if existing else isbn), existing
+
+
+def _apply_verified_catalog(
+    official_book: OfficialBook, verified: Mapping[str, str]
+) -> list[str]:
+    """
+    把查證到的書名、作者、出版社寫進「尚未查證」的共用書目，並標成已查證。
+
+    未查證的書目是第一位發布者自填的，可能是搶先填的假資料；
+    外部書目查得到時以外部資料為準。已查證的書目不會被改。
+    """
+    with transaction.atomic():
+        locked = _lock_official_book(official_book)
+        if locked.catalog_verified:
+            changed: list[str] = []
+        else:
+            changed = [
+                field
+                for field in VERIFIED_CATALOG_FIELDS
+                if verified.get(field) and getattr(locked, field) != verified[field]
+            ]
+            for field in changed:
+                setattr(locked, field, verified[field])
+            locked.catalog_verified = True
+            locked.save(update_fields=[*changed, "catalog_verified", "updated_at"])
+            if changed:
+                logger.warning(
+                    "unverified catalog corrected from external source",
+                    extra={"official_book_id": locked.pk, "fields": changed},
+                )
+    for field in (*VERIFIED_CATALOG_FIELDS, "catalog_verified"):
+        setattr(official_book, field, getattr(locked, field))
+    return changed
+
+
+def _new_catalog_defaults(
+    data: Mapping[str, Any], verified: Mapping[str, str] | None
+) -> dict[str, Any]:
+    """新共用書目的欄位：查證得到就用外部資料，查不到才用使用者填的。"""
+    defaults: dict[str, Any] = {
+        "title": _clean_catalog_value(data["title"]),
+        "author": _clean_catalog_value(data.get("author")),
+        "publisher": _clean_catalog_value(data.get("publisher")),
+        "category": data["category"],
+        "catalog_verified": verified is not None,
+    }
+    if verified:
+        for field in VERIFIED_CATALOG_FIELDS:
+            if verified.get(field):
+                defaults[field] = verified[field]
+    return defaults
+
+
 def publish_book(owner, data, photos=(), cover=None, cover_url=""):
     """
     發布（publish）：將一冊實體書上架為 SharedBook 並進入 TRANSFERABLE 狀態。
 
     完整流程：
-    1. OfficialBook 依 ISBN 建立；已存在時只補空白欄位、不覆寫
-       （見 fill_blank_catalog_fields）
+    1. OfficialBook 依正規化後的 ISBN（13 碼、驗檢查碼）建立；已存在時只補
+       空白欄位、不覆寫（見 fill_blank_catalog_fields）。新書目與尚未查證的
+       書目會先查外部書目，查得到就以外部的書名、作者、出版社為準
+       （見 resolve_catalog_isbn、_apply_verified_catalog）
     2. 建立 SharedBook（owner = keeper = 發布者，初始狀態 SUSPENDED）
     3. 附封面（見 _attach_cover：共用書目無封面才補上；已有封面時
-       上傳檔只存在這一冊；下載失敗不中斷）
+       上傳檔只存在這一冊；cover_url 在事務開始前就先下載，失敗不中斷）
     4. 寫入書況照片
     5. 透過 list_book() 走合法 FSM 通道 S → T
        （副作用：記錄上架時間、通知願望清單使用者）
@@ -298,19 +412,21 @@ def publish_book(owner, data, photos=(), cover=None, cover_url=""):
     Raises:
         ValidationError: 照片驗證/處理失敗
     """
-    isbn = data["isbn"]
+    # 照片張數先擋（#7），超過上限就不必再查外部書目、下載封面
     photos = check_photo_quota(0, photos, MAX_PHOTOS_PER_BOOK)
+    isbn, existing = resolve_catalog_isbn(data["isbn"])
+    # 新書目或尚未查證的書目才去查外部書目（有快取；在事務外，避免網路請求佔住連線）
+    verified = None
+    if existing is None or not existing.catalog_verified:
+        verified = verified_catalog_data(isbn)
+    downloaded_cover = _download_cover_outside_transaction(isbn, cover, cover_url)
     with _delete_saved_files_on_error() as saved_files, transaction.atomic():
         off_book, created = OfficialBook.objects.get_or_create(
-            isbn=isbn,
-            defaults={
-                "title": _clean_catalog_value(data["title"]),
-                "author": _clean_catalog_value(data.get("author")),
-                "publisher": _clean_catalog_value(data.get("publisher")),
-                "category": data["category"],
-            },
+            isbn=isbn, defaults=_new_catalog_defaults(data, verified)
         )
         if not created:
+            if verified and not off_book.catalog_verified:
+                _apply_verified_catalog(off_book, verified)
             fill_blank_catalog_fields(off_book, data)
 
         shared = SharedBook.objects.create(
@@ -322,7 +438,7 @@ def publish_book(owner, data, photos=(), cover=None, cover_url=""):
             loan_duration_days=data.get("loan_duration_days", 30),
         )
 
-        _attach_cover(off_book, shared, cover, cover_url, saved_files)
+        _attach_cover(off_book, shared, cover, downloaded_cover, saved_files)
 
         for image in photos:
             _create_book_photo(shared, owner, image)

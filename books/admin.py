@@ -61,6 +61,7 @@ class OfficialBookAdmin(admin.ModelAdmin):
         "author_columns",
         "publisher_display",
         "cover_image_preview",
+        "catalog_verified",
         "created_at",
     )
     search_fields = (
@@ -71,7 +72,7 @@ class OfficialBookAdmin(admin.ModelAdmin):
         "publisher_ref__name",
         "author_links__author__display_name",
     )
-    list_filter = ("category", "publisher_ref")
+    list_filter = ("catalog_verified", "category", "publisher_ref")
     readonly_fields = ("cover_image_preview", "created_at", "updated_at")
     list_per_page = 20
     inlines = [OfficialBookAuthorInline, SharedBookInline]
@@ -87,6 +88,9 @@ class OfficialBookAdmin(admin.ModelAdmin):
                     "author",
                     "publisher",
                     "publisher_ref",
+                    # 管理員手動更正書名、作者、出版社後勾選，之後發布就不會再被
+                    # 外部書目覆寫；取消勾選則下次發布會重新查證
+                    "catalog_verified",
                 )
             },
         ),

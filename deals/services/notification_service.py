@@ -273,6 +273,27 @@ def notify_book_overdue(deal):
         )
 
 
+# 同一本書（OfficialBook）的「願望書籍已可借閱」對同一人多久最多通知一次（#22）
+WISHLIST_NOTIFY_COOLDOWN = timedelta(hours=24)
+
+
+def recently_notified_wishers(official_book):
+    """
+    冷卻期內已收過這本書可借閱通知的使用者 id（#22）。
+
+    owner 反覆上架／下架時，每位願望者在冷卻期內只收到一次站內＋Push＋Email，
+    不會每次上架都再發一輪。以 OfficialBook 判定：同一本書的不同冊數也算同一則。
+    """
+    since = timezone.now() - WISHLIST_NOTIFY_COOLDOWN
+    return set(
+        Notification._default_manager.filter(
+            notification_type=Notification.NotificationType.BOOK_AVAILABLE,
+            shared_book__official_book=official_book,
+            created_at__gte=since,
+        ).values_list("recipient_id", flat=True)
+    )
+
+
 def notify_book_available(user, shared_book):
     """願望書籍已可借閱 → 通知願望書車的讀者"""
     notify(
@@ -285,10 +306,10 @@ def notify_book_available(user, shared_book):
 
 
 def notify_extend_requested(extension):
-    """收到延長申請 → 通知審核者"""
+    """收到延長申請 → 通知審核者（書籍 owner，見 extension_service.is_owner_reviewer）"""
     deal = extension.deal
     notify(
-        recipient=deal.responder,
+        recipient=deal.shared_book.owner,
         notification_type=Notification.NotificationType.EXTEND_REQUESTED,
         title="收到借閱延長申請",
         message=f"{display_name_for(extension.requested_by)} 申請將書籍「{_book_title(deal.shared_book)}」延長 {extension.extra_days} 天",

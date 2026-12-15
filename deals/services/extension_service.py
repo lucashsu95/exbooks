@@ -9,6 +9,7 @@ from datetime import timedelta
 
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
+from django.db.models import Sum
 from django_fsm import can_proceed
 
 from books.models import SharedBook
@@ -32,11 +33,13 @@ def is_extension_eligible(user, deal, pending=_UNSET):
 
     與 request_extension 的 guards 同一條規則（改規則時兩者必改）：
     1. 書籍狀態為 OCCUPIED（借閱中）
-    2. user 是該交易的 applicant（借閱者）
-    3. 該交易沒有 PENDING 的延長申請
+    2. 交易已面交（MEETED），且申請者就是書目前的持有者（#25：
+       書已傳到下一個人手上時，舊交易不能再延期）
+    3. user 是該交易的 applicant（借閱者）
+    4. 該交易沒有 PENDING 的延長申請
 
-    刻意不查 Deal 狀態：寫側 request_extension 同樣只以上列三條件為 guard，
-    讀側與寫側對齊，避免「入口藏起來但 service 仍受理」的讀寫分歧。
+    累計上限（LoanExtension.MAX_TOTAL_EXTRA_DAYS）只在寫側檢查並回傳剩餘天數，
+    讀側不多查一次 DB（呼叫端有查詢數預算）。
 
     Call site（皆只讀不寫，寫入權威仍是 request_extension）：
     - web deal_detail view context → 模板的「新增申請」入口條件
@@ -48,11 +51,43 @@ def is_extension_eligible(user, deal, pending=_UNSET):
     """
     if deal.shared_book.status != SharedBook.Status.OCCUPIED:
         return False
+    if not _is_current_possession(deal):
+        return False
     if user != deal.applicant:
         return False
     if pending is _UNSET:
         pending = deal.extensions.filter(status=LoanExtension.Status.PENDING).first()
     return pending is None
+
+
+def _is_current_possession(deal):
+    """交易已面交，而且申請者就是書目前的持有者（這筆交易就是書現在的借閱）。"""
+    return (
+        deal.status == Deal.Status.MEETED
+        and deal.applicant_id == deal.shared_book.keeper_id
+    )
+
+
+def approved_extra_days(deal):
+    """這筆交易已核准的延長天數合計。"""
+    return (
+        LoanExtension.objects.filter(
+            deal_id=deal.pk, status=LoanExtension.Status.APPROVED
+        ).aggregate(
+            total=Sum("extra_days")
+        )["total"]
+        or 0
+    )
+
+
+def _assert_within_total_cap(deal, extra_days):
+    used = approved_extra_days(deal)
+    cap = LoanExtension.MAX_TOTAL_EXTRA_DAYS
+    if used + extra_days > cap:
+        raise ValidationError(
+            f"每筆借閱最多延長 {cap} 天，已延長 {used} 天，"
+            f"這次最多還能申請 {max(cap - used, 0)} 天"
+        )
 
 
 @transaction.atomic
@@ -65,6 +100,8 @@ def request_extension(deal, applicant, extra_days):
     - BR-2: 延長天數 7~30 天（service 層執行 extra_days 欄位 validator）
     - 同一筆交易同時只允許一筆待審核的延長申請，核准或拒絕後才能再申請
     - 申請者必須是 Deal 的 applicant（借入者）
+    - 交易須已面交且申請者是書目前的持有者（#25）
+    - 每筆交易已核准的延長合計不超過 LoanExtension.MAX_TOTAL_EXTRA_DAYS（#25）
 
     guards 是該規則的執行側：逐條件拋個別錯誤訊息，PENDING 檢查走
     鎖定讀取（MySQL RR 下一致讀取看不到對方剛 commit 的列）。
@@ -84,7 +121,11 @@ def request_extension(deal, applicant, extra_days):
 
     # 鎖定 deal 列串行化並發申請；PENDING 檢查也走鎖定讀取，
     # MySQL RR 下一致讀取會讀舊快照，看不到對方剛 commit 的列
-    deal = Deal.objects.select_for_update().get(pk=deal.pk)
+    deal = Deal.objects.select_for_update().select_related("shared_book").get(
+        pk=deal.pk
+    )
+    if not _is_current_possession(deal):
+        raise ValidationError("這筆交易不是書目前的借閱，不能申請延長")
     if (
         deal.extensions.filter(status=LoanExtension.Status.PENDING)
         .select_for_update()
@@ -94,6 +135,7 @@ def request_extension(deal, applicant, extra_days):
         raise ValidationError("該交易已有待審核的延長申請，請等待審核完成")
 
     LoanExtension._meta.get_field("extra_days").clean(extra_days, None)
+    _assert_within_total_cap(deal, extra_days)
 
     try:
         extension = LoanExtension.objects.create(
@@ -129,14 +171,17 @@ def request_extension(deal, applicant, extra_days):
     return extension
 
 
-def is_owner_or_keeper_reviewer(shared_book, reviewer):
+def is_owner_reviewer(shared_book, reviewer):
     """
-    延長申請審核資格（單一事實來源）：審核者須為該書籍的 Owner 或 Keeper。
+    延長申請審核資格（單一事實來源）：審核者只能是該書籍的 Owner（#25）。
+
+    以前 Keeper 也可以審核，但在開放傳遞的書上，書傳到下一個人手上後，
+    「現任 Keeper」可以幫舊交易核准延期、繞過 owner。
 
     寫側 approve_extension / reject_extension 與讀側 rules.py 的
     is_extension_reviewer predicate 皆以此為準。
     """
-    return reviewer in {shared_book.owner, shared_book.keeper}
+    return reviewer == shared_book.owner
 
 
 @transaction.atomic
@@ -146,7 +191,8 @@ def approve_extension(extension, reviewer):
 
     使用 FSM 狀態轉換：PENDING → APPROVED
 
-    - 審核者需為 SharedBook 的 Owner 或 Keeper
+    - 審核者需為 SharedBook 的 Owner（#25）
+    - 交易須仍是書目前的借閱，且核准後累計不超過上限（#25）
     - 審核後，延長 Deal.due_date
     - 先鎖 deal 列、再鎖 extension 列（與 request 路徑同序）串行化並發核准；
       PENDING 以鎖定讀取判定，in-memory 物件可能是核准前的舊快照
@@ -155,8 +201,8 @@ def approve_extension(extension, reviewer):
     deal = Deal.objects.select_for_update().get(pk=extension.deal_id)
     extension = LoanExtension.objects.select_for_update().get(pk=extension.pk)
 
-    if not is_owner_or_keeper_reviewer(deal.shared_book, reviewer):
-        raise ValidationError("只有書籍 Owner 或 Keeper 可以審核延長申請")
+    if not is_owner_reviewer(deal.shared_book, reviewer):
+        raise ValidationError("只有書籍 Owner 可以審核延長申請")
 
     if reviewer == extension.requested_by:
         raise ValidationError("申請者不可審核自己的延長申請")
@@ -166,6 +212,11 @@ def approve_extension(extension, reviewer):
 
     if not can_proceed(extension.approve):
         raise ValidationError("目前狀態無法核准延長申請")
+
+    # 申請後書可能已經轉手或交易已結束；累計上限也要在核准時再算一次
+    if not _is_current_possession(deal):
+        raise ValidationError("這筆交易已不是書目前的借閱，不能核准延長")
+    _assert_within_total_cap(deal, extension.extra_days)
 
     extension.approved_by = reviewer
     extension.approve()
@@ -213,8 +264,8 @@ def reject_extension(extension, reviewer):
     deal = Deal.objects.select_for_update().get(pk=extension.deal_id)
     extension = LoanExtension.objects.select_for_update().get(pk=extension.pk)
 
-    if not is_owner_or_keeper_reviewer(deal.shared_book, reviewer):
-        raise ValidationError("只有書籍 Owner 或 Keeper 可以審核延長申請")
+    if not is_owner_reviewer(deal.shared_book, reviewer):
+        raise ValidationError("只有書籍 Owner 可以審核延長申請")
 
     if reviewer == extension.requested_by:
         raise ValidationError("申請者不可審核自己的延長申請")
