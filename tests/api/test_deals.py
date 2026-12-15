@@ -247,12 +247,14 @@ class TestDealCreateApplicantIdentity:
             == status.HTTP_400_BAD_REQUEST
         )
 
-    def test_f7_except_keeper_only(self):
+    def test_f7_except_not_accepted_by_generic_create(self):
+        """#24：一般申請 API 不收 EX，持有者本人也一樣（例外處理有專用入口）。"""
         book = self._make_book(SharedBook.Status.OCCUPIED)
         assert (
             self._post_deal(self.keeper, book, "EX").status_code
-            == status.HTTP_201_CREATED
+            == status.HTTP_400_BAD_REQUEST
         )
+        assert not Deal.objects.filter(shared_book=book).exists()
         assert (
             self._post_deal(self.owner, book, "EX").status_code
             == status.HTTP_400_BAD_REQUEST

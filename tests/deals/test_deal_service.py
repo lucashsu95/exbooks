@@ -11,6 +11,7 @@ from django.utils import timezone
 from books.models import SharedBook
 from deals.models import Deal, DealMessage, Notification
 from deals.services.deal_service import (
+    _create_deal,
     accept_deal,
     cancel_deal,
     complete_meeting,
@@ -120,7 +121,7 @@ class TestCreateDeal:
     def test_except_valid_statuses(self, status):
         """EX: T/O/R 皆可（申請者為持有者；持有者不是 owner 本人）"""
         book = SharedBookFactory(status=status, keeper=UserFactory())
-        deal = create_deal(book.keeper, book, Deal.DealType.EXCEPT)
+        deal = _create_deal(book.keeper, book, Deal.DealType.EXCEPT)
         assert deal.deal_type == Deal.DealType.EXCEPT
 
     # --- BR-3: LN/RS 僅適用 RETURN ---
@@ -399,7 +400,7 @@ class TestCreateDeal:
             )
         # Case 2: EX 交易（keeper 發起）帶不符的套書參數 → 拒絕
         with pytest.raises(ValidationError):
-            create_deal(
+            _create_deal(
                 non_set_book.keeper,
                 non_set_book,
                 Deal.DealType.EXCEPT,
@@ -412,7 +413,7 @@ class TestCreateDeal:
     def test_except_invalid_statuses_raise(self, status):
         book = SharedBookFactory(status=status)
         with pytest.raises(ValidationError):
-            create_deal(book.keeper, book, Deal.DealType.EXCEPT)
+            _create_deal(book.keeper, book, Deal.DealType.EXCEPT)
 
     def test_except_requires_keeper_applicant(self):
         """EX: 只有持有者可申請；Owner（非持有者）與第三方皆拒絕。"""
@@ -420,9 +421,9 @@ class TestCreateDeal:
         keeper = UserFactory()
         book = SharedBookFactory(owner=owner, keeper=keeper, status="O")
         with pytest.raises(PermissionDenied, match="只有持有者"):
-            create_deal(owner, book, Deal.DealType.EXCEPT)
+            _create_deal(owner, book, Deal.DealType.EXCEPT)
         with pytest.raises(PermissionDenied, match="只有持有者"):
-            create_deal(UserFactory(), book, Deal.DealType.EXCEPT)
+            _create_deal(UserFactory(), book, Deal.DealType.EXCEPT)
 
     # --- 通知 ---
 

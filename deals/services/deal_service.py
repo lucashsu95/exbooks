@@ -19,7 +19,7 @@ from django.utils import timezone
 from django_fsm import can_proceed
 
 from accounts.services.trust_service import get_borrowing_limits
-from accounts.models import TrustScoreLedger
+from accounts.models import TrustScoreLedger, UserProfile
 from books.models import BookPhoto, SharedBook
 from books.services.book_service import (
     declare_exception,
@@ -211,7 +211,40 @@ def validate_deal_applicant(applicant, shared_book, deal_type):
 # ============================================================================
 
 
-@transaction.atomic
+# 借閱類交易（受信用等級的冊數與天數上限管束）
+BORROW_DEAL_TYPES = (Deal.DealType.LOAN, Deal.DealType.TRANSFER)
+# 佔用借閱額度的交易狀態
+ACTIVE_DEAL_STATUSES = (
+    Deal.Status.REQUESTED,
+    Deal.Status.RESPONDED,
+    Deal.Status.MEETED,
+)
+
+
+def _applicant_borrowing_limits(applicant):
+    """
+    申請者的信用等級與借閱上限（create_deal 與 accept_deal 共用）。
+
+    Raises:
+        ValidationError: 帳號被限制或封鎖
+    """
+    user_groups = list(applicant.groups.values_list("name", flat=True))
+    if "banned" in user_groups or "restricted" in user_groups:
+        raise ValidationError("您的帳號已被限制或封鎖，無法申請借閱。")
+
+    trust_level = 0
+    for group_name in user_groups:
+        if group_name.startswith("trust_lv"):
+            try:
+                trust_level = int(group_name.replace("trust_lv", ""))
+                break
+            except ValueError:
+                continue
+    return trust_level, get_borrowing_limits(trust_level)
+
+
+
+
 def create_deal(
     applicant,
     shared_book,
@@ -223,7 +256,43 @@ def create_deal(
     note=None,
 ):
     """
-    建立交易申請。
+    建立交易申請（Web／API 的一般申請入口）。
+
+    例外處理（EX）不能從這裡建立（#24）：直接建 EX 交易時書不會轉成
+    例外狀況，接受後書會卡在 V／P 沒有路可退。EX 一律走 create_exception。
+
+    其餘說明見 _create_deal。
+
+    Raises:
+        ValidationError: deal_type 為 EX，或 _create_deal 的各項檢查未通過
+    """
+    if deal_type == Deal.DealType.EXCEPT:
+        raise ValidationError("例外處理請從書籍頁的「申請例外處理」送出。")
+    return _create_deal(
+        applicant=applicant,
+        shared_book=shared_book,
+        deal_type=deal_type,
+        book_set=book_set,
+        loan_duration_days=loan_duration_days,
+        meeting_location=meeting_location,
+        meeting_time=meeting_time,
+        note=note,
+    )
+
+
+@transaction.atomic
+def _create_deal(
+    applicant,
+    shared_book,
+    deal_type,
+    book_set=None,
+    loan_duration_days=None,
+    meeting_location="",
+    meeting_time=None,
+    note=None,
+):
+    """
+    建立交易申請（內部實作；EX 只由 create_exception 呼叫）。
 
     Business Rules:
     - BR-3: LN/RS 僅適用於「閱畢即還」書籍
@@ -250,23 +319,11 @@ def create_deal(
         },
     )
     # 借閱權限檢查 (Trust Level - Groups)
-    if deal_type in (Deal.DealType.LOAN, Deal.DealType.TRANSFER):
-        # 檢查是否被限制或封鎖
-        user_groups = applicant.groups.values_list("name", flat=True)
-        if "banned" in user_groups or "restricted" in user_groups:
-            raise ValidationError("您的帳號已被限制或封鎖，無法申請借閱。")
-
-        # 取得信用等級 (trust_lvX)
-        trust_level = 0
-        for group_name in user_groups:
-            if group_name.startswith("trust_lv"):
-                try:
-                    trust_level = int(group_name.replace("trust_lv", ""))
-                    break
-                except ValueError:
-                    continue
-
-        limits = get_borrowing_limits(trust_level)
+    limits = None
+    if deal_type in BORROW_DEAL_TYPES:
+        # 先鎖申請者的 profile，再做任何讀取（#26，見 _lock_borrower_profile）
+        _lock_borrower_profile(applicant.pk)
+        trust_level, limits = _applicant_borrowing_limits(applicant)
 
         if trust_level < shared_book.min_trust_level:
             raise ValidationError(
@@ -275,14 +332,11 @@ def create_deal(
                 f" 需至少 {shared_book.min_trust_level}。"
             )
 
-        # 檢查借閱數量
+        # profile 已在最前面鎖住：同一人平行送出的申請會排隊，
+        # 後到的那筆在這裡數得到先到那筆剛建立的交易
         active_deals = Deal.objects.filter(
             applicant=applicant,
-            status__in=[
-                Deal.Status.REQUESTED,
-                Deal.Status.RESPONDED,
-                Deal.Status.MEETED,
-            ],
+            status__in=ACTIVE_DEAL_STATUSES,
         ).count()
 
         if active_deals >= limits["max_books"]:
@@ -342,11 +396,16 @@ def create_deal(
 
     responder = _get_responder(shared_book, deal_type)
 
-    # 計算到期日（僅 LN/TF 需要）
+    # 計算借期與到期日（僅 LN/TF 需要）
+    # 借期在申請時鎖定在交易上（#11）：之後 owner 改書籍借期不影響這筆交易；
+    # 實際天數取「指定或書籍預設」與信用等級上限的較小值（#26）
     due_date = None
-    if deal_type in (Deal.DealType.LOAN, Deal.DealType.TRANSFER):
-        # 如果有指定借閱天數，使用指定值；否則使用書籍預設值
-        duration = loan_duration_days or shared_book.loan_duration_days
+    duration = None
+    if deal_type in BORROW_DEAL_TYPES:
+        duration = min(
+            loan_duration_days or shared_book.loan_duration_days,
+            int(limits["max_days"]),
+        )
         due_date = timezone.now().date() + timedelta(days=duration)
 
     deal = Deal.objects.create(
@@ -358,6 +417,7 @@ def create_deal(
         applicant=applicant,
         responder=responder,
         due_date=due_date,
+        loan_duration_days=duration,
         meeting_location=meeting_location,
         meeting_time=meeting_time,
     )
@@ -397,6 +457,7 @@ def create_deal(
 
 
 @transaction.atomic
+@transaction.atomic
 def create_exception(book, applicant, description=""):
     """
     申請例外處理：建立 EX 交易並將書籍狀態轉為 EXCEPTION。
@@ -413,7 +474,8 @@ def create_exception(book, applicant, description=""):
         PermissionDenied: 申請者非持有者
         ValidationError: 書籍狀態不符等
     """
-    deal = create_deal(
+    # 建交易與書轉例外狀況在同一個 transaction，任一步失敗都整筆回滾
+    deal = _create_deal(
         applicant=applicant,
         shared_book=book,
         deal_type=Deal.DealType.EXCEPT,
@@ -516,6 +578,7 @@ def upload_deal_photos(deal, uploader, photos, caption=""):
 # ============================================================================
 #
 # 鎖序（全部交易 service 一致）：先鎖交易，再鎖書籍。
+# 借閱類交易的申請與接受，會在這之前先鎖申請者 profile（見 _lock_borrower_profile）。
 # 鎖住後一律重讀，再檢查狀態，避免用過期資料覆寫同時發生的轉換。
 # 同一本書的多筆交易（accept 的 BR-15 自動取消）在鎖住書之後才讀取。
 
@@ -534,6 +597,48 @@ def _lock_deal_and_book(deal):
 
 
 
+def _lock_borrower_profile(user_id):
+    """
+    鎖住借閱者的 profile（#26 借閱冊數上限的併發保護）。
+
+    同一人的借閱申請與接受都先拿這把鎖，所以會排隊執行。這個鎖必須是
+    transaction 裡的第一個查詢：正式環境的 MySQL 是 REPEATABLE READ，
+    第一次一般讀取就會固定畫面；如果先讀了信用等級或交易，再鎖再數，
+    後到的那筆數的是舊畫面，看不到先到那筆剛 commit 的交易，兩筆會一起通過上限。
+    鎖之後才建立畫面，就看得到。
+
+    鎖序：借閱者 profile → 交易 → 書籍。只用 user_id 鎖，不先讀 user 物件。
+    """
+    UserProfile.objects.select_for_update().filter(user_id=user_id).values_list(
+        "pk", flat=True
+    ).first()
+
+
+def _assert_borrow_quota_on_accept(deal):
+    """
+    接受時重驗申請者的借閱冊數（#26）：申請後信用等級可能下降，
+    或同一人有多筆申請同時被接受。
+
+    只數已接受、尚未結束的借閱（RESPONDED／MEETED），還在申請中的不算；
+    呼叫端（accept_deal）已在最前面鎖住申請者 profile，再鎖交易與書。
+    """
+    applicant = deal.applicant
+    _, limits = _applicant_borrowing_limits(applicant)
+    accepted = (
+        Deal.objects.filter(
+            applicant=applicant,
+            status__in=(Deal.Status.RESPONDED, Deal.Status.MEETED),
+        )
+        .exclude(pk=deal.pk)
+        .count()
+    )
+    if accepted >= limits["max_books"]:
+        raise ValidationError(
+            "申請者目前的信用等級只能同時借閱 "
+            f"{int(limits['max_books'])} 本書，無法再接受這筆申請"
+        )
+
+
 @transaction.atomic
 def accept_deal(deal):
     """
@@ -550,6 +655,10 @@ def accept_deal(deal):
         ValidationError: 如果狀態轉換不允許
     """
     logger.info("accept_deal", extra={"deal_id": deal.id})
+    # 借閱類交易先鎖申請者 profile，再鎖交易與書（#26，見 _lock_borrower_profile）。
+    # 交易類別建立後不會變，用傳進來的物件判斷即可，不先查資料庫
+    if deal.deal_type in BORROW_DEAL_TYPES:
+        _lock_borrower_profile(deal.applicant_id)
     # 行鎖：確保接受流程原子性，防止併發接受 (Phase 1-4)
     deal = _lock_deal_and_book(deal)
 
@@ -563,6 +672,9 @@ def accept_deal(deal):
         raise ValidationError(
             f"書籍目前狀態為「{deal.shared_book.get_status_display()}」，無法接受此交易"
         )
+
+    if deal.deal_type in BORROW_DEAL_TYPES:
+        _assert_borrow_quota_on_accept(deal)
 
     deal.accept()
     deal.save()
