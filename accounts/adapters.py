@@ -11,19 +11,18 @@ import uuid
 import os
 from urllib.parse import urlparse
 
-from django.contrib.auth import get_user_model
 from django.core.files.base import ContentFile
 from django.urls import reverse
 
 import requests
 
 from allauth.account.adapter import DefaultAccountAdapter
+from allauth.account.models import EmailAddress
 from allauth.socialaccount.adapter import DefaultSocialAccountAdapter
 
 from .models import UserProfile
 
 logger = logging.getLogger(__name__)
-User = get_user_model()
 
 
 class ExbookAccountAdapter(DefaultAccountAdapter):
@@ -171,61 +170,48 @@ class ExbookSocialAccountAdapter(DefaultSocialAccountAdapter):
 
     def pre_social_login(self, request, sociallogin):
         """
-        社交登入前的處理。
+        社交登入前的處理：為既有用戶補下載 Google 頭像（如果沒有的話）。
 
-        檢查：
-        1. 是否已有相同 email 的本地帳號（自動連結）
-        2. 用戶是否需要補填 birth_date
-        3. 下載 Google 頭像（如果沒有的話）
+        帳號連結不在這裡做。同 email 的既有帳號由 allauth 的
+        SOCIALACCOUNT_EMAIL_AUTHENTICATION 處理，並由
+        can_authenticate_by_email 把關（見下方），避免 Google 登入被
+        併進別人用你 email 預先註冊、但從未驗證的帳號（pre-hijacking）。
         """
-        email = sociallogin.user.email
+        if not sociallogin.is_existing or not sociallogin.account:
+            return
 
-        if email:
-            try:
-                # 嘗試找到現有用戶
-                existing_user = User.objects.get(email=email)
+        picture_url = sociallogin.account.extra_data.get("picture")
+        if not picture_url:
+            return
 
-                # 自動連結現有帳號
-                if sociallogin.is_existing:
-                    logger.debug(f"Social account already linked to {email}")
-                else:
-                    sociallogin.connect(request, existing_user)
-                    logger.info(f"Linked social account to existing user: {email}")
+        user = sociallogin.user
+        try:
+            profile = user.profile
+            if profile.avatar:
+                return
+            response = requests.get(picture_url, timeout=10)
+            if response.status_code == 200:
+                parsed_url = urlparse(picture_url)
+                ext = os.path.splitext(parsed_url.path)[1] or ".jpg"
+                filename = f"google_avatar_{uuid.uuid4().hex[:8]}{ext}"
+                profile.avatar.save(filename, ContentFile(response.content), save=True)
+                logger.info(f"Downloaded Google avatar for existing user: {user.pk}")
+        except UserProfile.DoesNotExist:
+            logger.debug(f"No profile for user {user.pk}, will be created in save_user")
+        except Exception as e:
+            logger.warning(f"Failed to download avatar for existing user: {e}")
 
-                # 為既有用戶下載 Google 頭像（如果沒有的話）
-                if sociallogin.account:
-                    extra_data = sociallogin.account.extra_data
-                    picture_url = extra_data.get("picture")
-                    if picture_url:
-                        try:
-                            profile = existing_user.profile
-                            if not profile.avatar:
-                                response = requests.get(picture_url, timeout=10)
-                                if response.status_code == 200:
-                                    parsed_url = urlparse(picture_url)
-                                    ext = os.path.splitext(parsed_url.path)[1] or ".jpg"
-                                    filename = (
-                                        f"google_avatar_{uuid.uuid4().hex[:8]}{ext}"
-                                    )
-                                    profile.avatar.save(
-                                        filename,
-                                        ContentFile(response.content),
-                                        save=True,
-                                    )
-                                    logger.info(
-                                        f"Downloaded Google avatar for existing user: {email}"
-                                    )
-                        except UserProfile.DoesNotExist:
-                            logger.debug(
-                                f"No profile for {email}, will be created in save_user"
-                            )
-                        except Exception as e:
-                            logger.warning(
-                                f"Failed to download avatar for existing user: {e}"
-                            )
+    def can_authenticate_by_email(self, login, email):
+        """
+        Google 登入的 email 對到既有帳號時，是否直接登入該帳號。
 
-            except User.DoesNotExist:
-                logger.debug(f"New user from social login: {email}")
+        allauth 本身已確認 Google 端 email 是驗證過的；這裡再要求本地端
+        也有「已驗證」的同一 email，雙邊都驗證才登入／連結。本地帳號
+        沒驗證過（可能是別人拿你的 email 先註冊的），就不併進去。
+        """
+        if not super().can_authenticate_by_email(login, email):
+            return False
+        return EmailAddress.objects.filter(email__iexact=email, verified=True).exists()
 
     def is_open_for_signup(self, request, sociallogin):
         """
